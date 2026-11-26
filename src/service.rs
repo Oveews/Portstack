@@ -1,0 +1,566 @@
+use crate::{
+    Stack, atomic,
+    catalog::{executable, port, validate},
+    read_optional,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT},
+    System::Threading::*,
+};
+const HIDDEN: u32 = 0x08000000;
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Instance {
+    pub pid: u32,
+    created: u64,
+}
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+impl Handle {
+    fn inspect(pid: u32, access: u32) -> Result<Option<(Self, PathBuf, u64)>> {
+        unsafe {
+            let raw = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | 0x100000 | access,
+                0,
+                pid,
+            );
+            if raw.is_null() {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(87) {
+                    return Ok(None);
+                }
+                return Err(e.into());
+            }
+            let h = Self(raw);
+            if WaitForSingleObject(raw, 0) != WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            let mut path = vec![0u16; 32768];
+            let mut len = path.len() as u32;
+            let mut t = FILETIME::default();
+            let mut e = FILETIME::default();
+            let mut k = FILETIME::default();
+            let mut u = FILETIME::default();
+            if QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &mut len) == 0
+                || GetProcessTimes(raw, &mut t, &mut e, &mut k, &mut u) == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            use std::os::windows::ffi::OsStringExt;
+            Ok(Some((
+                h,
+                PathBuf::from(std::ffi::OsString::from_wide(&path[..len as usize])),
+                ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64,
+            )))
+        }
+    }
+}
+fn cmd(p: impl AsRef<Path>) -> Command {
+    let mut c = Command::new(p.as_ref());
+    c.creation_flags(HIDDEN).stdin(Stdio::null());
+    c
+}
+fn run(c: &mut Command) -> Result<String> {
+    let out = c.output()?;
+    ensure!(
+        out.status.success(),
+        "{} ({}): {} {}",
+        Path::new(c.get_program())
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim(),
+        String::from_utf8_lossy(&out.stdout).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+}
+fn slash(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+pub fn is_db(id: &str) -> bool {
+    matches!(id, "mariadb" | "mysql" | "postgres")
+}
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+impl Stack {
+    fn record(&self, id: &str) -> PathBuf {
+        self.root.join(format!("run/{id}.json"))
+    }
+    fn data(&self, id: &str) -> PathBuf {
+        self.root.join("data").join(id)
+    }
+    fn log(&self, id: &str) -> PathBuf {
+        self.root.join(format!("logs/{id}.log"))
+    }
+    fn checked_handle(&self, id: &str, access: u32) -> Result<Option<(Instance, Handle)>> {
+        validate(id)?;
+        let Some(rec) = read_optional::<Instance>(&self.record(id))? else {
+            return Ok(None);
+        };
+        if let Some((h, path, t)) = Handle::inspect(rec.pid, access)? {
+            if rec.created == t && same_file(&path, &self.package(id)?.join(executable(id))) {
+                return Ok(Some((rec, h)));
+            }
+        }
+        Ok(None)
+    }
+    pub fn live(&self, id: &str) -> Result<Option<Instance>> {
+        Ok(self.checked_handle(id, 0)?.map(|p| p.0))
+    }
+    fn password(&self, id: &str) -> Result<String> {
+        let p = self.root.join(format!("config/{id}.key"));
+        match fs::read_to_string(&p) {
+            Ok(s) => {
+                let s = s.trim();
+                ensure!(
+                    s.len() == 48 && s.bytes().all(|c| c.is_ascii_hexdigit()),
+                    "Invalid key file for {id}"
+                );
+                Ok(s.to_owned())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    !self.data(id).exists(),
+                    "The existing {id} cluster needs its original config/{id}.key"
+                );
+                use rand::RngCore;
+                let mut b = [0u8; 24];
+                rand::rng().fill_bytes(&mut b);
+                let s: String = b.iter().map(|v| format!("{v:02x}")).collect();
+                atomic(&p, s.as_bytes())?;
+                Ok(s)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn prepare_db(&self, id: &str, base: &Path) -> Result<()> {
+        let data = self.data(id);
+        let pass = self.password(id)?;
+        if id != "postgres" {
+            let conf = format!(
+                "[client]\nuser=root\npassword={pass}\nhost=127.0.0.1\nport={}\nprotocol=TCP\n",
+                port(id).unwrap()
+            );
+            atomic(
+                &self.root.join(format!("config/{id}-client.ini")),
+                conf.as_bytes(),
+            )?;
+        }
+        if data.exists() {
+            ensure!(
+                data.join(".portstack-cluster").is_file(),
+                "Unrecognized {id} data directory. Inspect {} before starting",
+                data.display()
+            );
+            return Ok(());
+        }
+        let staging = tempfile::Builder::new()
+            .prefix(".init-")
+            .tempdir_in(self.root.join("data"))?;
+        let cluster = staging.path().join("cluster");
+        let bin = base.join("bin");
+        match id {
+            "postgres" => {
+                let pw = staging.path().join("password");
+                fs::write(&pw, format!("{pass}\n"))?;
+                run(cmd(bin.join("initdb.exe"))
+                    .arg("-D")
+                    .arg(&cluster)
+                    .args([
+                        "-U",
+                        "postgres",
+                        "--encoding=UTF8",
+                        "--locale=C",
+                        "--auth=scram-sha-256",
+                    ])
+                    .arg(format!("--pwfile={}", pw.display())))?;
+            }
+            "mariadb" => {
+                let helper = ["mariadb-install-db.exe", "mysql_install_db.exe"]
+                    .iter()
+                    .map(|n| bin.join(n))
+                    .find(|p| p.exists())
+                    .context("Missing MariaDB initializer")?;
+                run(cmd(helper)
+                    .arg(format!("--datadir={}", cluster.display()))
+                    .arg(format!("--password={pass}"))
+                    .arg(format!("--port={}", port(id).unwrap()))
+                    .current_dir(base))?;
+            }
+            "mysql" => {
+                run(cmd(bin.join("mysqld.exe"))
+                    .args(["--no-defaults", "--initialize-insecure"])
+                    .arg(format!("--basedir={}", base.display()))
+                    .arg(format!("--datadir={}", cluster.display())))?;
+                fs::write(
+                    cluster.join(".first-start.sql"),
+                    format!("ALTER USER 'root'@'localhost' IDENTIFIED BY '{pass}';\n"),
+                )?;
+            }
+            _ => bail!("Unknown database"),
+        }
+        fs::write(cluster.join(".portstack-cluster"), id)?;
+        fs::rename(cluster, data)?;
+        Ok(())
+    }
+    fn nginx_args(&self, c: &mut Command) -> Result<()> {
+        let prefix = self.root.join("run/nginx");
+        fs::create_dir_all(prefix.join("logs"))?;
+        fs::create_dir_all(prefix.join("temp"))?;
+        c.arg("-p")
+            .arg(format!("{}/", slash(&prefix)))
+            .arg("-c")
+            .arg(self.root.join("run/nginx.conf"));
+        Ok(())
+    }
+    fn service_command(&self, id: &str, base: &Path, port: u16) -> Result<Command> {
+        let mut c = cmd(base.join(executable(id)));
+        c.current_dir(base);
+        let data = self.data(id);
+        let site = slash(&self.root.join("www"));
+        let log = slash(&self.log(id));
+        match id {
+            "mysql" | "mariadb" => {
+                c.arg("--no-defaults")
+                    .arg(format!("--basedir={}", base.display()))
+                    .arg(format!("--datadir={}", data.display()))
+                    .arg("--bind-address=127.0.0.1")
+                    .arg(format!("--port={port}"))
+                    .arg("--console");
+                if id == "mysql" {
+                    c.arg("--mysqlx=OFF");
+                    let init = data.join(".first-start.sql");
+                    if init.exists() {
+                        c.arg(format!("--init-file={}", init.display()));
+                    }
+                }
+            }
+            "php" => {
+                c.arg("-d")
+                    .arg(format!("extension_dir={}", base.join("ext").display()));
+                for ext in [
+                    "mysqli",
+                    "pdo_mysql",
+                    "pgsql",
+                    "pdo_pgsql",
+                    "openssl",
+                    "curl",
+                    "mbstring",
+                ] {
+                    if base.join(format!("ext/php_{ext}.dll")).is_file() {
+                        c.arg("-d").arg(format!("extension={ext}"));
+                    }
+                }
+                c.arg("-S")
+                    .arg(format!("127.0.0.1:{port}"))
+                    .arg("-t")
+                    .arg(self.root.join("www"));
+            }
+            "nginx" => {
+                let config = format!(
+                    "worker_processes 1;\npid nginx.pid;\nerror_log \"{log}\";\nevents {{ worker_connections 512; }}\nhttp {{ include \"{}/conf/mime.types\"; access_log off; server {{ listen 127.0.0.1:{port}; server_name localhost; root \"{site}\"; index index.php index.html; location / {{ try_files $uri $uri/ =404; }} location ~* \\.php(?:/|$) {{ proxy_pass http://127.0.0.1:8000; }} }} }}\n",
+                    slash(base)
+                );
+                atomic(&self.root.join("run/nginx.conf"), config.as_bytes())?;
+                self.nginx_args(&mut c)?;
+            }
+            "apache" => {
+                let config = format!(
+                    "ServerRoot \"{}\"\nServerName localhost\nListen 127.0.0.1:{port}\nPidFile \"{}\"\nErrorLog \"{log}\"\nLoadModule authz_core_module modules/mod_authz_core.so\nLoadModule dir_module modules/mod_dir.so\nLoadModule mime_module modules/mod_mime.so\nLoadModule proxy_module modules/mod_proxy.so\nLoadModule proxy_http_module modules/mod_proxy_http.so\nTypesConfig conf/mime.types\nDocumentRoot \"{site}\"\n<Directory \"{site}\">\nRequire all granted\nDirectoryIndex index.php index.html\n</Directory>\nProxyPassMatch \"(?i)^/(.*\\.php(?:/.*)?)$\" \"http://127.0.0.1:8000/$1\"\n",
+                    slash(base),
+                    slash(&self.root.join("run/apache.pid"))
+                );
+                let path = self.root.join("run/httpd.conf");
+                atomic(&path, config.as_bytes())?;
+                c.arg("-d").arg(base).arg("-f").arg(path);
+            }
+            _ => bail!("{id} is a terminal runtime"),
+        }
+        Ok(c)
+    }
+    pub fn start(&self, id: &str) -> Result<String> {
+        validate(id)?;
+        let _g = self.lock()?;
+        let base = self.package(id)?;
+        let port = port(id).context("Use a Portstack terminal to run this runtime")?;
+        if self.live(id)?.is_some() {
+            return Ok(format!("{id} is already running"));
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        drop(TcpListener::bind(addr).with_context(|| format!("Port {port} is in use"))?);
+        if is_db(id) {
+            self.prepare_db(id, &base)?;
+        }
+        if id == "postgres" {
+            let log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.root.join("logs/postgres-control.log"))?;
+            let status = cmd(base.join("bin/pg_ctl.exe"))
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .arg("-D")
+                .arg(self.data(id))
+                .arg("-l")
+                .arg(self.log(id))
+                .args([
+                    "-w",
+                    "-t",
+                    "60",
+                    "-o",
+                    &format!("-h 127.0.0.1 -p {port}"),
+                    "start",
+                ])
+                .status()?;
+            ensure!(
+                status.success(),
+                "PostgreSQL startup failed. See logs/postgres-control.log and {}",
+                self.log(id).display()
+            );
+        }
+        let pid = if id == "postgres" {
+            let lines = fs::read_to_string(self.data(id).join("postmaster.pid"))?;
+            lines
+                .lines()
+                .next()
+                .context("Missing postgres PID")?
+                .parse()?
+        } else {
+            let log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.log(id))?;
+            let mut c = self.service_command(id, &base, port)?;
+            c.stdout(log.try_clone()?).stderr(log).spawn()?.id()
+        };
+        let (_, path, created) = Handle::inspect(pid, 0)?.with_context(|| {
+            format!("{id} exited during startup. See {}", self.log(id).display())
+        })?;
+        ensure!(
+            same_file(&path, &base.join(executable(id))),
+            "Unexpected process image"
+        );
+        atomic(
+            &self.record(id),
+            &serde_json::to_vec(&Instance { pid, created })?,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            ensure!(
+                self.live(id)?.is_some(),
+                "{id} exited. See {}",
+                self.log(id).display()
+            );
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+                if !is_db(id) || self.query(id, "SELECT 1").is_ok() {
+                    if id == "mysql" && self.data(id).join(".first-start.sql").exists() {
+                        fs::remove_file(self.data(id).join(".first-start.sql"))?;
+                    }
+                    return Ok(format!("{id} is listening on {addr}"));
+                }
+            }
+            thread::sleep(Duration::from_millis(200))
+        }
+        bail!(
+            "{id} has not become ready. Inspect {} and use stop before retrying",
+            self.log(id).display()
+        )
+    }
+    pub fn stop(&self, id: &str) -> Result<String> {
+        validate(id)?;
+        let _g = self.lock()?;
+        let Some((rec, h)) =
+            self.checked_handle(id, if id == "php" { PROCESS_TERMINATE } else { 0 })?
+        else {
+            return Ok(format!("{id} is stopped"));
+        };
+        let base = self.package(id)?;
+        match id {
+            "php" => unsafe {
+                ensure!(
+                    TerminateProcess(h.0, 0) != 0,
+                    "Could not stop the PHP development server"
+                );
+            },
+            "postgres" => {
+                run(cmd(base.join("bin/pg_ctl.exe"))
+                    .arg("-D")
+                    .arg(self.data(id))
+                    .args(["-w", "-t", "60", "-m", "fast", "stop"]))?;
+            }
+            "mysql" | "mariadb" => {
+                let admin = if id == "mysql" {
+                    "mysqladmin.exe"
+                } else {
+                    "mariadb-admin.exe"
+                };
+                run(cmd(base.join("bin").join(admin))
+                    .arg(self.client_option(id))
+                    .arg("shutdown"))?;
+            }
+            "nginx" => {
+                let mut c = cmd(base.join("nginx.exe"));
+                self.nginx_args(&mut c)?;
+                run(c.args(["-s", "quit"]))?;
+            }
+            "apache" => unsafe {
+                let name: Vec<u16> = format!("ap{}_shutdown\0", rec.pid).encode_utf16().collect();
+                let raw = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+                ensure!(!raw.is_null(), "Apache shutdown event is unavailable");
+                let event = Handle(raw);
+                ensure!(SetEvent(event.0) != 0, "Apache shutdown failed");
+            },
+            _ => bail!("No managed service for {id}"),
+        }
+        ensure!(
+            unsafe { WaitForSingleObject(h.0, 60000) } == 0,
+            "Timed out waiting for {id} to stop"
+        );
+        fs::remove_file(self.record(id))?;
+        Ok(format!("Stopped {id}"))
+    }
+    fn client_option(&self, id: &str) -> String {
+        format!(
+            "--defaults-file={}",
+            self.root.join(format!("config/{id}-client.ini")).display()
+        )
+    }
+    fn db_cmd(&self, id: &str, dump: bool) -> Result<Command> {
+        ensure!(is_db(id), "Choose postgres, mariadb or mysql");
+        let bin = self.package(id)?.join("bin");
+        if id == "postgres" {
+            let mut c = cmd(bin.join(if dump { "pg_dump.exe" } else { "psql.exe" }));
+            c.env("PGPASSWORD", self.password(id)?).args([
+                "-h",
+                "127.0.0.1",
+                "-p",
+                "5432",
+                "-U",
+                "postgres",
+                "-w",
+            ]);
+            if !dump {
+                c.args(["-X", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]);
+            }
+            Ok(c)
+        } else {
+            let name = match (id, dump) {
+                ("mariadb", true) => "mariadb-dump.exe",
+                ("mariadb", false) => "mariadb.exe",
+                (_, true) => "mysqldump.exe",
+                _ => "mysql.exe",
+            };
+            let mut c = cmd(bin.join(name));
+            c.arg(self.client_option(id));
+            Ok(c)
+        }
+    }
+    fn query(&self, id: &str, sql: &str) -> Result<String> {
+        let mut c = self.db_cmd(id, false)?;
+        if id == "postgres" {
+            c.args(["-At", "-c", sql]);
+        } else {
+            c.args(["--batch", "--skip-column-names", "-e", sql]);
+        }
+        run(&mut c)
+    }
+    pub fn db(&self, action: &str, id: &str, name: Option<&str>) -> Result<String> {
+        ensure!(is_db(id), "Choose postgres, mariadb or mysql");
+        let _g = self.lock()?;
+        ensure!(self.live(id)?.is_some(), "Start {id} first");
+        if action == "list" {
+            return self.query(
+                id,
+                if id == "postgres" {
+                    "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname"
+                } else {
+                    "SHOW DATABASES"
+                },
+            );
+        }
+        if action == "console" {
+            let mut c = self.db_cmd(id, false)?;
+            c.creation_flags(0)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            drop(_g);
+            ensure!(c.status()?.success(), "Database console returned an error");
+            return Ok(String::new());
+        }
+        let n = name.context("A database name is required")?;
+        ensure!(
+            !n.is_empty()
+                && n.len() <= 63
+                && n.bytes().next().unwrap().is_ascii_alphabetic()
+                && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "Use a database name starting with a letter, followed by letters, digits or underscores (63 characters maximum)"
+        );
+        if action == "create" {
+            let quoted = if id == "postgres" {
+                format!("\"{n}\"")
+            } else {
+                format!("\u{60}{n}\u{60}")
+            };
+            self.query(id, &format!("CREATE DATABASE {quoted}"))?;
+            return Ok(format!("Created {n} on {id}"));
+        }
+        ensure!(action == "backup", "Unknown database action {action}");
+        let dir = self.root.join("backups");
+        let out = tempfile::NamedTempFile::new_in(&dir)?;
+        let mut c = self.db_cmd(id, true)?;
+        if id != "postgres" {
+            c.args([
+                "--single-transaction",
+                "--routines",
+                "--events",
+                "--databases",
+            ]);
+        }
+        c.arg(n).stdout(out.reopen()?).stderr(Stdio::piped());
+        let result = c.spawn()?.wait_with_output()?;
+        ensure!(
+            result.status.success(),
+            "Backup failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        out.as_file().sync_all()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dest = dir.join(format!("{id}-{n}-{stamp}.sql"));
+        out.persist_noclobber(&dest)?;
+        Ok(dest.display().to_string())
+    }
+    pub fn log_tail(&self, id: &str) -> Result<String> {
+        validate(id)?;
+        let mut f = File::open(self.log(id)).context("No service log yet")?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(16384)))?;
+        let mut b = Vec::new();
+        f.read_to_end(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+}

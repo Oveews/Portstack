@@ -1,0 +1,10 @@
+/target/
+/dist/
+/packages/
+/data/
+/config/
+/run/
+/logs/
+/backups/
+/www/
+*.pdb
