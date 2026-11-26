@@ -168,6 +168,8 @@ The script builds the locked Rust dependencies and writes a distributable ZIP un
 
 [Windows App SDK deployment](https://learn.microsoft.com/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps) · [naui](https://github.com/mokuichi147/naui) · [Scoop Main](https://github.com/ScoopInstaller/Main) · [MySQL package metadata](https://community.chocolatey.org/packages/mysql) · [Node releases](https://nodejs.org/dist/) · [Python NuGet](https://www.nuget.org/packages/python)
 
+For a publisher build, use the Windows account holding the release signing key, put the Windows SDK x64 signing tool on PATH, and set PORTSTACK_SIGN_RELEASE=1 before running the packaging script. Publish release.json and release.p7s beside the ZIP. The private key belongs to the publisher and stays outside the repository. Consumer builds and Windows CI run without this key.
+
 ## Licence
 
 Portstack's original code is licensed under MIT. The shipped third-party components keep their own licences in the release's third-party directory.

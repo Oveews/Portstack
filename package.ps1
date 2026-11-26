@@ -39,7 +39,7 @@ try {
         }
     }
     $files = @(Get-ChildItem -LiteralPath $bundle -File -Recurse | ForEach-Object {
-        [ordered]@{path=$_.FullName.Substring($bundle.Length+1).Replace('\\','/');sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()}
+        [ordered]@{path=$_.FullName.Substring($bundle.Length+1).Replace([char]92,[char]47);sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()}
     })
     [IO.File]::WriteAllText((Join-Path $bundle 'portstack-files.json'),($files | ConvertTo-Json -Compress))
     $archive = Join-Path $dist 'Portstack-windows-x64.zip'

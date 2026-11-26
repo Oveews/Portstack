@@ -86,7 +86,11 @@ fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 fn manifest(dir: &Path) -> Result<(Profile, String)> {
-    let bytes = fs::read(dir.join("portstack.toml")).context("Cannot read portstack.toml")?;
+    let mut bytes = Vec::new();
+    File::open(dir.join("portstack.toml"))
+        .context("Cannot read portstack.toml")?
+        .take(128 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 128 * 1024, "Profile exceeds 128 KiB");
     let p: Profile = toml::from_str(std::str::from_utf8(&bytes)?)?;
     ensure!(
@@ -388,7 +392,7 @@ fn proxy_config(s: &Stack, p: &Profile, dir: &Path, run: &Path, tls: bool) -> Re
         )
     };
     Ok(format!(
-        "daemon off;\nworker_processes 1;\npid {}; error_log {}; events {{ worker_connections 256; }} http {{ access_log off; include {}; map $http_upgrade $connection_upgrade {{ default upgrade; '' close; }} server {{ {reject} server_name _; return 404; }} server {{ {listen} server_name {}.localhost; location ~ (^|/)[.] {{ return 404; }} location = /portstack.toml {{ return 404; }} {route} }} }}",
+        "daemon off;\nworker_processes 1;\npid {}; error_log {}; events {{ worker_connections 256; }} http {{ access_log off; include {}; map $http_upgrade $connection_upgrade {{ default upgrade; '' close; }} server {{ {reject} server_name _; return 404; }} server {{ {listen} server_name {}.localhost; location ~ (^|/)[.] {{ return 404; }} location ~* /portstack[.]toml$ {{ return 404; }} {route} }} }}",
         quote(&run.join("nginx.pid"))?,
         quote(&run.join("gateway.log"))?,
         quote(&s.package("nginx")?.join("conf/mime.types"))?,

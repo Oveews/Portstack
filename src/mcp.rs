@@ -73,7 +73,7 @@ const TOOLS: [(&str, &str); 18] = [
     ),
     (
         "db_backup",
-        "Write a logical SQL dump to the portable backups folder.",
+        "Create a verified database backup in the configured backup directory.",
     ),
 ];
 fn schema(name: &str) -> Value {

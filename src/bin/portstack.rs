@@ -16,13 +16,18 @@ const HELP: &str = r#"Portstack · portable Windows development stack
   portstack maintain                   Apply the automatic-update policy once
   portstack db list|console ENGINE      List databases or open its SQL console
   portstack db create ENGINE NAME      Create an empty database
-  portstack db backup ENGINE NAME      Write a SQL dump under backups
+  portstack db backup ENGINE NAME      Write a backup and its verification manifest
   portstack project import PATH|init NAME|list  Register a checkout or create a profile
   portstack project preview|start|stop|status|log|open|terminal|https|trust NAME
   portstack mcp [--read-only] [--project NAME]  Start an optionally scoped stdio MCP server
   portstack app check|apply|rollback      Manage signed Portstack releases
   portstack composer install|status       Manage portable Composer
-  portstack agents status|test|register   Inspect, test or register the server and skills for Codex
+  portstack backup directory [PATH|--reset]   Configure the backup destination
+  portstack backup list|verify PATH       Browse or verify backups
+  portstack db restore ENGINE DUMP --as NEW_NAME   Restore as a new database
+  portstack doctor | ports | port set SERVICE NUMBER   Inspect or change service ports
+  portstack move prepare|repair          Check readiness for moving or repair local integration
+  portstack agents status|test|register|register-readonly   Inspect, test or register the server and skills for Codex
   portstack agents json|toml|skills       Show client configuration or bundled skill location
   portstack agents permissions|protect|restore   Inspect, restrict or restore Windows folder access
 

@@ -1,9 +1,16 @@
 param([string]$Action,[string]$App,[string]$Current,[string]$Signer)
 $ErrorActionPreference='Stop'
+$env:PSModulePath=Join-Path $PSHOME 'Modules'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $App=[IO.Path]::GetFullPath($App)
 $store=Join-Path $App '.portstack-updates'
+function File-Digest([string]$path) {
+    $stream=[IO.File]::OpenRead($path)
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+    finally { $sha.Dispose(); $stream.Dispose() }
+}
 function Save-Text($path,$value) {
     $temp=$path+'.'+[guid]::NewGuid().ToString('N')
     [IO.File]::WriteAllText($temp,$value,[Text.UTF8Encoding]::new($false))
@@ -27,16 +34,17 @@ function Inventory($base) {
     $values=[IO.File]::ReadAllText($list) | ConvertFrom-Json
     $result=@{}
     foreach($item in $values){
-        $path=Safe-File $base $item.path
-        if ($result.ContainsKey($item.path) -or $item.sha256 -notmatch '^[a-fA-F0-9]{64}$'){throw 'Invalid release inventory'}
-        $result[$item.path]=$item.sha256
+        $relative=([string]$item.path).Replace([char]92,[char]47)
+        $path=Safe-File $base $relative
+        if ($result.ContainsKey($relative) -or $item.sha256 -notmatch '^[a-fA-F0-9]{64}$'){throw 'Invalid release inventory'}
+        $result[$relative]=$item.sha256
     }
-    $result['portstack-files.json']=(Get-FileHash -LiteralPath $list -Algorithm SHA256).Hash
+    $result['portstack-files.json']=(File-Digest $list)
     return $result
 }
 function Verify-Files($base,$files){
     foreach($name in $files.Keys){
-        if ((Get-FileHash -LiteralPath (Safe-File $base $name) -Algorithm SHA256).Hash -ne $files[$name]){throw "Changed application file: $name"}
+        if ((File-Digest (Safe-File $base $name)) -ne $files[$name]){throw "Changed application file: $name"}
     }
 }
 function Copy-Atomic($from,$to){
@@ -52,7 +60,7 @@ function Deploy($base,$incoming,$outgoing) {
     $order=@($incoming.Keys | Where-Object {$_ -ne 'portstack-files.json'})+@('portstack-files.json')
     foreach($name in $order){
         $dest=Safe-File $App $name
-        if ([IO.File]::Exists($dest) -and (Get-FileHash -LiteralPath $dest).Hash -eq $incoming[$name]) {continue}
+        if ([IO.File]::Exists($dest) -and (File-Digest $dest) -eq $incoming[$name]) {continue}
         Copy-Atomic (Safe-File $base $name) $dest
     }
     foreach($name in $outgoing.Keys){
@@ -69,7 +77,7 @@ function Commit {
     foreach($name in $files | Sort-Object -Unique){
         $path=Safe-File $App $name
         if ([IO.File]::Exists($path)){
-            $actual=(Get-FileHash -LiteralPath $path).Hash
+            $actual=(File-Digest $path)
             if ($actual -ne $to[$name] -and $actual -ne $from[$name]){throw "Application file changed since staging: $name"}
         }
     }
@@ -129,7 +137,7 @@ try{
     $metadata=[Text.Encoding]::UTF8.GetString($manifest)|ConvertFrom-Json
     if ($metadata.version -ne $version -or $metadata.sha256 -notmatch '^[a-fA-F0-9]{64}$'){throw 'Signed version or digest mismatch'}
     $zip=Join-Path $txn 'release.zip';$client.DownloadFile($url+'Portstack-windows-x64.zip',$zip)
-    if ((Get-FileHash $zip).Hash -ne $metadata.sha256){throw 'Signed release checksum mismatch'}
+    if ((File-Digest $zip) -ne $metadata.sha256){throw 'Signed release checksum mismatch'}
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive=[IO.Compression.ZipFile]::OpenRead($zip)
     try{foreach($e in $archive.Entries){if (!$e.Name){continue};$rel=$e.FullName.Replace('\','/');if (!$rel.StartsWith('Portstack/')){throw 'Unexpected ZIP layout'};$dest=Safe-File $new $rel.Substring(10);[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest));[IO.Compression.ZipFileExtensions]::ExtractToFile($e,$dest)}}finally{$archive.Dispose()}
