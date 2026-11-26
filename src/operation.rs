@@ -101,6 +101,12 @@ fn run_helper(
     outputs: &[&File],
     limit: u64,
 ) -> Result<ExitStatus> {
+    let (child, job) = spawn_in_job(command)?;
+    let status = wait_or_terminate(child, timeout, outputs, limit);
+    drop(job);
+    status
+}
+pub(crate) fn spawn_in_job(command: &mut Command) -> Result<(Child, OwnedHandle)> {
     let job = unsafe {
         let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if raw.is_null() {
@@ -159,10 +165,7 @@ fn run_helper(
         let _ = child.wait();
         return Err(error);
     }
-    // Closing the job also cleans up any descendants on manager exit or cancellation.
-    let status = wait_or_terminate(child, timeout, outputs, limit);
-    drop(job);
-    status
+    Ok((child, job))
 }
 
 fn read_capture(mut file: File, limit: u64) -> Result<Vec<u8>> {

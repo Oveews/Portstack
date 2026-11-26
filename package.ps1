@@ -14,7 +14,7 @@ try {
     $bundle = Join-Path $stage 'Portstack'
     New-Item -ItemType Directory -Path $bundle -Force | Out-Null
     Copy-Item "$release/naui-winappsdk/*" $bundle -Recurse
-    Copy-Item "$release/PortstackDesktop.exe","$release/portstack.exe","$PSScriptRoot/README.md" $bundle
+    Copy-Item "$release/PortstackDesktop.exe","$release/portstack.exe","$PSScriptRoot/README.md","$PSScriptRoot/LICENSE" $bundle
     Copy-Item "$PSScriptRoot/skills" $bundle -Recurse
     $licenses = Join-Path $bundle 'third-party'
     New-Item -ItemType Directory -Path (Join-Path $licenses 'Adminer') -Force | Out-Null
@@ -28,9 +28,36 @@ try {
             Copy-Item -LiteralPath $file.FullName -Destination $destination
         }
     }
+    if ($env:PORTSTACK_SIGN_RELEASE -eq '1') {
+        $identity = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Join-Path $PSScriptRoot 'assets/release-signer.cer'))
+        foreach ($name in 'portstack.exe','PortstackDesktop.exe') {
+            $file = Join-Path $bundle $name
+            & signtool.exe sign /sha1 $identity.Thumbprint /fd SHA256 $file
+            if ($LASTEXITCODE) {throw "Authenticode signing failed for $name"}
+            $actual = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($file))
+            if ($actual.Thumbprint -ne $identity.Thumbprint) {throw 'Unexpected Authenticode signer'}
+        }
+    }
+    $files = @(Get-ChildItem -LiteralPath $bundle -File -Recurse | ForEach-Object {
+        [ordered]@{path=$_.FullName.Substring($bundle.Length+1).Replace('\\','/');sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()}
+    })
+    [IO.File]::WriteAllText((Join-Path $bundle 'portstack-files.json'),($files | ConvertTo-Json -Compress))
     $archive = Join-Path $dist 'Portstack-windows-x64.zip'
     tar.exe -a -cf $archive -C $stage Portstack
     if ($LASTEXITCODE) { throw 'Archive creation failed' }
+    if ($env:PORTSTACK_SIGN_RELEASE -eq '1') {
+        $v = ($metadata.packages | Where-Object { $_.name -eq 'portstack' }).version
+        $signed = Join-Path $dist 'release.json'
+        [IO.File]::WriteAllText($signed,([ordered]@{version=$v;sha256=(Get-FileHash $archive).Hash.ToLowerInvariant()}|ConvertTo-Json -Compress))
+        Add-Type -AssemblyName System.Security
+        $content=[Security.Cryptography.Pkcs.ContentInfo]::new([IO.File]::ReadAllBytes($signed))
+        $cms=[Security.Cryptography.Pkcs.SignedCms]::new($content,$true)
+        $cert=Get-Item ('Cert:/CurrentUser/My/'+$identity.Thumbprint)
+        $signer=[Security.Cryptography.Pkcs.CmsSigner]::new($cert)
+        $signer.IncludeOption=[Security.Cryptography.X509Certificates.X509IncludeOption]::EndCertOnly
+        $cms.ComputeSignature($signer)
+        [IO.File]::WriteAllBytes((Join-Path $dist 'release.p7s'),$cms.Encode())
+    }
     Write-Output $archive
 } finally {
     Pop-Location

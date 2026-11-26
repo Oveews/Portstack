@@ -1,5 +1,5 @@
 use crate::{Stack, atomic};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
     fs,
@@ -99,12 +99,16 @@ impl Stack {
         let base = path(base)?;
         let log = path(&self.root.join(format!("logs/{id}.log")))?;
         let sites = self.sites()?;
+        let php_port = self.service_port("php")?.context("No PHP port")?;
         if id == "nginx" {
             let mut servers = format!(
                 "server {{ listen 127.0.0.1:{port} default_server; server_name _; return 404; }}\n"
             );
             for s in &sites {
-                servers.push_str(&nginx_host(&s.hostname, &path(&s.document_root)?, port));
+                servers.push_str(
+                    &nginx_host(&s.hostname, &path(&s.document_root)?, port)
+                        .replace("127.0.0.1:8000", &format!("127.0.0.1:{php_port}")),
+                );
             }
             return Ok(format!(
                 "worker_processes 1;\npid nginx.pid;\nerror_log \"{log}\";\nevents {{ worker_connections 512; }}\nhttp {{ include \"{base}/conf/mime.types\"; access_log off; {servers} }}\n"
@@ -117,7 +121,10 @@ impl Stack {
         );
         c.push_str(&format!("<VirtualHost 127.0.0.1:{port}>\nServerName localhost\nRewriteEngine On\nRewriteRule ^ - [R=404,L]\n</VirtualHost>\n"));
         for s in &sites {
-            c.push_str(&apache_host(&s.hostname, &path(&s.document_root)?, port))
+            c.push_str(
+                &apache_host(&s.hostname, &path(&s.document_root)?, port)
+                    .replace("127.0.0.1:8000", &format!("127.0.0.1:{php_port}")),
+            )
         }
         Ok(c)
     }

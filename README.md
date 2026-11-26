@@ -29,6 +29,53 @@ Place each project in its own folder under `www`. Start PHP to serve them direct
 
 Downloads require HTTPS. Portstack reads metadata from the feeds and verifies archive digests before unpacking. It uses Windows' bundled curl.exe. Scoop and Chocolatey installation scripts are never executed. Runtime distribution terms and system prerequisites are those of their respective publishers. Some vendor binaries require a Microsoft Visual C++ x64 runtime on the host.
 
+## Start a project
+
+In **Projects**, import the absolute path of a trusted checkout or initialize a project under `www`. Portstack creates `portstack.toml` if it does not already exist. It detects common Node, PHP and Python layouts. Review the generated commands, set the exact runtime versions and shared services you need, then choose **Preview plan → Start project**. The desktop opens the returned URL. The CLI and MCP return the same URL. **Project terminal** opens a shell in the checkout with its pinned tools first on PATH.
+
+```powershell
+.\portstack.exe project import G:\code\shop
+.\portstack.exe project preview shop
+.\portstack.exe project start shop
+.\portstack.exe project status shop
+.\portstack.exe project log shop
+.\portstack.exe project stop shop
+```
+
+Commit the profile with the checkout. For example, a Vite project using PostgreSQL can declare:
+
+```toml
+schema = 1
+name = "shop"
+document_root = "."
+http_port = 18110
+https_port = 18111
+web = "frontend"
+services = ["postgres"]
+
+[runtimes]
+node = "26.13.1"
+
+[[processes]]
+name = "frontend"
+command = ["npm", "run", "dev", "--", "--host", "127.0.0.1", "--port", "{port}", "--strictPort"]
+port = 18112
+```
+
+Start opens a dedicated loopback nginx gateway for `shop.localhost:18110` and forwards HTTP and WebSockets to the declared web process. Add other long-running commands as additional `[[processes]]` entries. Each command is an argument array starting with node, npm, npx, php, python or composer. The launcher sets HOST, PORT and the project PATH. A service needing its own binding flags should use its loopback option and the `{port}` placeholder. Install the checkout's own dependencies from its project terminal. For a static site, omit `web` and `processes` and set `document_root` to its public files.
+
+Project pins for Node, Python and PHP are installed side by side, with verified archives, and leave the workspace's active runtime versions intact. Downloading a historical PHP pin requires a matching published manifest and accessible archive. Databases listed in `services` use the workspace's shared engines and continue running when the project stops. Keep checkouts inside the portable workspace to move them with the stack. Reimport external checkouts if their location changes.
+
+To enable HTTPS, stop the project, choose **Enable HTTPS** and explicitly trust its certificate on this PC, then start again. Each project has a hostname-specific development certificate. Its private key stays in the Windows user's LocalAppData. To revoke trust, remove that certificate from the current user's Trusted Root Certification Authorities store.
+
+## Portable tools and updates
+
+**Updates and tools** can install portable Composer using the upstream PHAR and SHA-256. Its home and cache travel with the workspace. Use `portstack composer install` or `portstack composer status`.
+
+The same page checks for Portstack releases, shows their notes, stages a signed application update and restores the preceding application files. The updater verifies the detached signature on `release.json` against the embedded Portstack publisher key, then verifies the ZIP and its inventory. Close the desktop and its MCP connections to finish an update. A pending update can be resumed with **Apply**. User projects, data, config and runtime packages are outside the release inventory. The release uses a project-managed signing certificate. Public Windows publisher trust requires a separately issued certificate.
+
+**Prepare for move** lists active projects, services, tracked terminals and operations to close before disconnecting the drive. **Repair on this PC** refreshes matching PATH and Codex entries. Use `portstack doctor` to inspect port owners and alternate ports, then `portstack port set postgres 55432` while the service is stopped. Project gateway and process ports are set in each profile.
+
 ## Terminal and PATH
 
 **Terminal** in the sidebar opens a persistent Windows pseudoconsole (ConPTY) inside the app. Commands share a working directory and environment. Enter sends a line, **Ctrl+C** interrupts a foreground command, and **New session** becomes available after exit. The compact view shows the current 32-row screen. **Open interactive terminal** opens Windows Terminal when installed, with a separate command prompt as fallback. Use it for full-screen editors, interactive prompts requiring individual keys, or longer scrollback. Node.js includes both npm and npx.
@@ -71,11 +118,13 @@ The package detail page offers **List databases**, **Create database** and **Bac
 .\portstack.exe stop postgres
 ```
 
-Backups are SQL files under `backups`. Failed dumps do not appear as completed backups. For PostgreSQL the dump covers one database and excludes server roles. To inspect a startup failure, run `portstack log PACKAGE`. PostgreSQL startup controller messages also appear in `logs\postgres-control.log`. If a port is already occupied, Portstack reports the conflict.
+Choose a backup directory on a different drive to keep a separate copy of database backups. The backup inventory records the engine, version, creation time, size and SHA-256. **Verify** checks its digest. **Restore as new database** verifies it again and refuses an existing target. PostgreSQL backups use the native custom format (.dump). MariaDB and MySQL use .sql. Keep the matching metadata file beside the dump. Older SQL-only backups can still be restored with the vendor client. Server roles, foreign definers or objects requiring administrator privileges can require a manual restore. To inspect a startup failure, run `portstack log PACKAGE`. PostgreSQL startup controller messages also appear in `logs\postgres-control.log`. If a port is already occupied, Portstack reports the conflict.
 
 ## Agents
 
-Open **Agent connections → Register with Codex** to test the server, register this executable and workspace, and install the service and database skills. **Check Codex registration** verifies the configured location and installed skills. **Test MCP connection** starts a local stdio session, lists its tools, and reads the stack status. After moving the installation, register again from the new location. These actions also work from the terminal:
+Project-aware agents can call `list_projects`, `project_status` and `preview_project`. Pass the reviewed `profile_digest` and the project name to `start_project`. The server rejects a stale digest. Use `project_log` and `stop_project` for follow-up. Choose the read-only registration option to restrict Codex to inspection. A dedicated client can also scope its server to one imported project using `portstack mcp --read-only --project shop` or `portstack mcp --project shop`. Restrictions apply to both discovery and execution.
+
+Open **Agent connections → Register with Codex** to test the server, register this executable and workspace, and install the project, service and database skills. **Check Codex registration** verifies the configured location and installed skills. **Test MCP connection** starts a local stdio session, lists its tools, and reads the stack status. After moving the installation, register again from the new location. These actions also work from the terminal:
 
 ```powershell
 .\portstack.exe agents test
@@ -105,7 +154,7 @@ args = ["mcp"]
 tool_timeout_sec = 3600
 ```
 
-Update the client path if the drive letter changes. The server exposes status, update checks, verified installs and updates, start/stop/restart, project host discovery, log tail, and database list/create/backup. It communicates over standard input and output, accepts frames up to 64 KiB, and can run four tool calls concurrently. A client can ping or cancel during a download or backup. Portstack discards incomplete output and keeps ownership of any service already launched. The two bundled skill folders under `skills` can be copied into an agent's skill directory or a project's `.agents/skills`.
+Update the client path if the drive letter changes. The server exposes status, update checks, verified installs and updates, start/stop/restart, project host discovery, log tail, and database list/create/backup. It communicates over standard input and output, accepts frames up to 64 KiB, and can run four tool calls concurrently. A client can ping or cancel during a download or backup. Portstack discards incomplete output and keeps ownership of any service already launched. The three bundled skill folders under `skills` can be copied into an agent's skill directory or a project's `.agents/skills`.
 
 ## Build from source
 
@@ -118,3 +167,7 @@ Use an x64 Windows developer shell with stable Rust for **x86_64-pc-windows-msvc
 The script builds the locked Rust dependencies and writes a distributable ZIP under `dist`. The first build fetches the Windows App SDK components from NuGet and verifies their hashes. The public ZIP contains the manager, GUI runtime, Adminer, skills and notices. Install development runtimes from the GUI or CLI.
 
 [Windows App SDK deployment](https://learn.microsoft.com/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps) · [naui](https://github.com/mokuichi147/naui) · [Scoop Main](https://github.com/ScoopInstaller/Main) · [MySQL package metadata](https://community.chocolatey.org/packages/mysql) · [Node releases](https://nodejs.org/dist/) · [Python NuGet](https://www.nuget.org/packages/python)
+
+## Licence
+
+Portstack's original code is licensed under MIT. The shipped third-party components keep their own licences in the release's third-party directory.

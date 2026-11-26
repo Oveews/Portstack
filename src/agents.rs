@@ -12,7 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SKILLS: [(&str, &str); 2] = [
+const SKILLS: [(&str, &str); 3] = [
+    (
+        "portstack-projects",
+        include_str!("../skills/portstack-projects/SKILL.md"),
+    ),
     (
         "portstack-services",
         include_str!("../skills/portstack-services/SKILL.md"),
@@ -185,15 +189,24 @@ fn skill_dir() -> Result<PathBuf> {
     ensure!(base.is_absolute(), "Codex home must be absolute");
     Ok(base.join("skills"))
 }
+fn previous_skill(name: &str, text: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    name == "portstack-databases"
+        && format!(
+            "{:x}",
+            Sha256::digest(text.replace("\r\n", "\n").as_bytes())
+        ) == "8b304d86aa824c0bb69e76073edf374974d97f0077bdf9c8479a9899deb6ab02"
+}
 fn skills_to_install() -> Result<Vec<(PathBuf, &'static str)>> {
     let dir = skill_dir()?;
     let mut missing = Vec::new();
     for (name, body) in SKILLS {
         let file = dir.join(name).join("SKILL.md");
         match fs::read_to_string(&file) {
-            Ok(old) => ensure!(
-                old.replace("\r\n", "\n") == body.replace("\r\n", "\n"),
-                "Existing skill differs at {}. Move or rename that copy before registration.",
+            Ok(old) if old.replace("\r\n", "\n") == body.replace("\r\n", "\n") => {}
+            Ok(old) if previous_skill(name, &old) => missing.push((file, body)),
+            Ok(_) => bail!(
+                "Existing skill differs at {}. Move or rename it before registration.",
                 file.display()
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push((file, body)),
@@ -203,7 +216,7 @@ fn skills_to_install() -> Result<Vec<(PathBuf, &'static str)>> {
     Ok(missing)
 }
 
-fn registration() -> Result<Option<Value>> {
+pub(crate) fn registration() -> Result<Option<Value>> {
     let output = crate::operation::output(
         codex()?.args(["mcp", "get", "portstack", "--json"]),
         Duration::from_secs(20),
@@ -221,6 +234,9 @@ fn registration() -> Result<Option<Value>> {
         error.trim()
     )
 }
+fn portstack_args(v: &Value) -> bool {
+    v == &json!(["mcp"]) || v == &json!(["mcp", "--read-only"])
+}
 fn matches_registration(entry: &Value, exe: &Path, stack: &Stack) -> bool {
     let transport = &entry["transport"];
     let same = |a: Option<&str>, b: &Path| {
@@ -234,11 +250,11 @@ fn matches_registration(entry: &Value, exe: &Path, stack: &Stack) -> bool {
         .or_else(|| exe.parent()?.to_str());
     entry["enabled"] == true
         && same(transport["command"].as_str(), exe)
-        && transport["args"] == json!(["mcp"])
+        && portstack_args(&transport["args"])
         && same(root, &stack.root)
 }
 
-fn register(exe: &Path, stack: &Stack) -> Result<String> {
+fn register(exe: &Path, stack: &Stack, readonly: bool) -> Result<String> {
     let skills = skills_to_install()?;
     let current = registration()?;
     if let Some(entry) = &current {
@@ -248,7 +264,7 @@ fn register(exe: &Path, stack: &Stack) -> Result<String> {
             .and_then(|s| Path::new(s).file_name());
         ensure!(
             file.is_some_and(|s| s.eq_ignore_ascii_case("portstack.exe"))
-                && transport["args"] == json!(["mcp"]),
+                && portstack_args(&transport["args"]),
             "Another server is registered as portstack. Resolve that name in Codex settings first."
         );
     }
@@ -256,7 +272,14 @@ fn register(exe: &Path, stack: &Stack) -> Result<String> {
     let mut edits = Vec::new();
     for (field, value) in [
         ("command", json!(exe)),
-        ("args", json!(["mcp"])),
+        (
+            "args",
+            if readonly {
+                json!(["mcp", "--read-only"])
+            } else {
+                json!(["mcp"])
+            },
+        ),
         ("env.PORTSTACK_ROOT", json!(stack.root)),
         ("enabled", json!(true)),
     ] {
@@ -268,26 +291,70 @@ fn register(exe: &Path, stack: &Stack) -> Result<String> {
     {
         edits.push(json!({"keyPath":"mcp_servers.portstack.tool_timeout_sec","value":3600,"mergeStrategy":"replace"}));
     }
-    let mut cmd = codex()?;
-    cmd.args(["app-server", "--listen", "stdio://"]);
-    let mut c = Client::open(&mut cmd)?;
-    c.request(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"portstack","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}}))?;
-    c.send(json!({"method":"initialized","params":{}}))?;
-    c.request(json!({"id":2,"method":"config/batchWrite","params":{"edits":edits,"reloadUserConfig":true}}))?;
+    write_edits(edits)?;
     for (path, body) in skills {
         fs::create_dir_all(path.parent().context("Missing skill directory")?)?;
         let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
         f.write_all(body.as_bytes())?;
-        f.persist_noclobber(&path)?;
+        if path.is_file() {
+            let name = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            ensure!(
+                previous_skill(name, &fs::read_to_string(&path)?),
+                "Existing skill was edited during setup"
+            );
+            f.persist(&path)?;
+        } else {
+            f.persist_noclobber(&path)?;
+        }
     }
     let saved = registration()?.context("Codex did not save the server")?;
     ensure!(
         matches_registration(&saved, exe, stack),
         "Codex settings override this registration"
     );
-    Ok("Registered this installation in Codex and installed both skills. Open a new chat to use Portstack.".into())
+    Ok("Registered this installation in Codex and installed the bundled skills. Open a new chat to use Portstack.".into())
 }
 
+pub(crate) fn relocate_registration(
+    previous_app: &Path,
+    previous_workspace: &Path,
+    current_app: &Path,
+    stack: &Stack,
+) -> Result<String> {
+    let Some(entry) = registration()? else {
+        return Ok("No Codex registration.".into());
+    };
+    let t = &entry["transport"];
+    let old = previous_app.join("portstack.exe");
+    let oldroot = t["env"]["PORTSTACK_ROOT"]
+        .as_str()
+        .map(Path::new)
+        .unwrap_or(previous_app);
+    if !portstack_args(&t["args"])
+        || t["command"].as_str().map(Path::new) != Some(&old)
+        || oldroot != previous_workspace
+    {
+        return Ok(
+            "Codex registration belongs to a different installation or is already current.".into(),
+        );
+    }
+    let edits=[("command",json!(current_app.join("portstack.exe"))),("env.PORTSTACK_ROOT",json!(stack.root))].into_iter().map(|(key,v)|json!({"keyPath":format!("mcp_servers.portstack.{key}"),"value":v,"mergeStrategy":"replace"})).collect();
+    write_edits(edits)?;
+    Ok("Repaired Codex registration.".into())
+}
+fn write_edits(edits: Vec<Value>) -> Result<()> {
+    let mut cmd = codex()?;
+    cmd.args(["app-server", "--listen", "stdio://"]);
+    let mut c = Client::open(&mut cmd)?;
+    c.request(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"portstack","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}}))?;
+    c.send(json!({"method":"initialized","params":{}}))?;
+    c.request(json!({"id":2,"method":"config/batchWrite","params":{"edits":edits,"reloadUserConfig":true}}))?;
+    Ok(())
+}
 fn permissions(action: &str, app: &Path, stack: &Stack) -> Result<String> {
     let mut roots = vec![app.to_path_buf()];
     if !stack.root.starts_with(app) {
@@ -338,6 +405,12 @@ pub fn command(stack: &Stack, action: &str) -> Result<String> {
         "test" => test(&exe, stack),
         "status" => {
             let message = match registration()? {
+                Some(e)
+                    if matches_registration(&e, &exe, stack)
+                        && e["transport"]["args"] == json!(["mcp", "--read-only"]) =>
+                {
+                    "Codex is registered in read-only mode."
+                }
                 Some(e) if matches_registration(&e, &exe, stack) => {
                     "Codex is registered to this installation."
                 }
@@ -347,12 +420,13 @@ pub fn command(stack: &Stack, action: &str) -> Result<String> {
                 None => "Portstack is not registered in Codex.",
             };
             let skills = match skills_to_install() {
-                Ok(missing) => format!("{} of 2 bundled skills installed.", 2 - missing.len()),
+                Ok(missing) => format!("{} of 3 bundled skills installed.", 3 - missing.len()),
                 Err(e) => e.to_string(),
             };
             Ok(format!("{message} {skills}"))
         }
-        "register" => register(&exe, stack),
+        "register" => register(&exe, stack, false),
+        "register-readonly" => register(&exe, stack, true),
         "permissions" | "protect" | "restore" => permissions(action, app, stack),
         _ => {
             bail!("Use status, test, register, json, toml, skills, permissions, protect or restore")

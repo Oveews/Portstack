@@ -1,9 +1,13 @@
 [package]
 name = "portstack"
-version = "0.3.0"
+version = "0.4.0"
+license = "MIT"
 edition = "2024"
 
 [dependencies]
+toml = "1.2"
+dunce = "1"
+rcgen = "0.13"
 base64 = "0.22"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

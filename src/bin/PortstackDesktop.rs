@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+#[path = "desktop/development.rs"]
+mod development;
 #[path = "desktop/workspace.rs"]
 mod workspace;
 use naui::{
@@ -16,13 +18,22 @@ use std::{
     rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-const WORKSPACE: [&str; 5] = [
+const WORKSPACE: [&str; 8] = [
     "Services",
+    "Projects",
     "Project sites",
     "Terminal",
+    "Database backups",
     "Environment",
+    "Updates and tools",
     "Agent connections",
 ];
+const PROJECTS: usize = 1;
+const SITES: usize = 2;
+const TERMINAL: usize = 3;
+const BACKUPS: usize = 4;
+const ENVIRONMENT: usize = 5;
+const AGENTS: usize = 7;
 const PACKAGES: usize = WORKSPACE.len();
 type Refresh = Rc<dyn Fn()>;
 
@@ -67,11 +78,12 @@ struct View {
     hooks: Rc<RefCell<Vec<(usize, Refresh)>>>,
     busy_buttons: Rc<RefCell<Vec<Button>>>,
     banner: Label,
+    result_link: Button,
     recent: Rc<RefCell<VecDeque<(usize, String, String)>>>,
     history: TextArea,
     active_job: Rc<RefCell<Option<(usize, String)>>>,
     generation: Rc<Cell<u64>>,
-    last_package: Rc<RefCell<Option<(usize, Option<String>, bool, bool)>>>,
+    last_package: Rc<RefCell<Option<(usize, Option<String>, Option<u16>, bool, bool)>>>,
 }
 impl View {
     fn id(&self) -> &'static str {
@@ -134,6 +146,7 @@ impl View {
         let recent = self.recent.borrow();
         let message = recent.iter().find(|(p, _, _)| *p == self.page.get());
         self.output.set_visible(message.is_some());
+        self.result_link.set_visible(message.is_some());
         if let Some((_, _, message)) = message {
             self.output.set_text(message);
         }
@@ -165,7 +178,15 @@ impl View {
             }
         };
         let free = !self.busy.get();
-        let snapshot = (i, version.cloned(), live, free);
+        let endpoint = match self.stack.service_port(id) {
+            Ok(port) => port,
+            Err(e) => {
+                self.output.set_visible(true);
+                self.output.set_text(&format!("{e:#}"));
+                return;
+            }
+        };
+        let snapshot = (i, version.cloned(), endpoint, live, free);
         if self.last_package.borrow().as_ref() == Some(&snapshot) {
             return;
         }
@@ -191,7 +212,7 @@ impl View {
             } else {
                 TextColor::Secondary
             });
-        self.detail.set_text(&if let Some(p) = port(id) {
+        self.detail.set_text(&if let Some(p) = endpoint {
             format!("Local endpoint   127.0.0.1:{p}")
         } else {
             "Available in the workspace terminal after installation.".into()
@@ -276,7 +297,12 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     progress.set_wrap(true);
     progress.set_accessible_label(Some("Current operation"));
     progress.set_visible(false);
-    root.attach(&progress, CellAt::new(1, 0));
+    let header = row(ui)?;
+    let result_link = ui.button("View action result")?;
+    result_link.set_visible(false);
+    header.append(&progress);
+    header.append(&result_link);
+    root.attach(&header, CellAt::new(1, 0));
     let auto = ui.checkbox("Auto-update installed packages")?;
     auto.set_checked(stack.state().map(|s| s.automatic).unwrap_or(false));
     let nav = vpanel(ui, 8.)?;
@@ -355,6 +381,10 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     let scroll = ui.scroll()?;
     scroll.set_sizing(Sizing::fill());
     scroll.set_child(&shell);
+    result_link.on_click({
+        let scroll = scroll.clone();
+        move || scroll.scroll_to_end()
+    });
     root.attach(&scroll, CellAt::new(1, 1));
     let v = View {
         stack,
@@ -368,6 +398,7 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
         busy_buttons: Default::default(),
         recent: Default::default(),
         banner: progress,
+        result_link,
         history,
         title,
         category,
@@ -397,11 +428,25 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
         tx: tx.clone(),
     };
     let dashboard = workspace::dashboard(ui, &jobs)?;
+    let profiles = development::projects(ui, &jobs)?;
     let sites = workspace::sites(ui, &jobs)?;
     let terminal = workspace::terminal(ui, &jobs, v.page.clone())?;
+    let backups = development::backups(ui, &jobs)?;
     let environment = workspace::environment(ui, &jobs, &auto)?;
+    development::portability(ui, &jobs, &environment)?;
+    let updates = development::updates(ui, &jobs)?;
     let agents = workspace::agents(ui, &jobs)?;
-    let pages = vec![dashboard, sites, terminal, environment, agents, right];
+    let pages = vec![
+        dashboard,
+        profiles,
+        sites,
+        terminal,
+        backups,
+        environment,
+        updates,
+        agents,
+        right,
+    ];
     for (i, p) in pages.iter().enumerate() {
         p.set_visible(i == 0);
         shell.append(p)

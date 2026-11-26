@@ -1,11 +1,15 @@
 pub mod agents;
+pub mod backup;
 pub mod catalog;
+pub mod extras;
 pub mod mcp;
 mod operation;
+pub mod projects;
 pub mod service;
 pub mod sites;
 pub mod terminal;
 pub mod tools;
+pub mod transfer;
 use anyhow::{Context, Result, bail, ensure};
 use catalog::{IDS, executable, numbers, port, validate};
 use serde::{Deserialize, Serialize};
@@ -138,6 +142,7 @@ impl Stack {
     }
     pub fn status(&self) -> Result<Value> {
         let s = self.state()?;
+        let ports = self.service_ports()?;
         let mut rows = vec![];
         for id in IDS {
             let v = s.active.get(id);
@@ -151,7 +156,7 @@ impl Stack {
             } else {
                 "ready"
             };
-            rows.push(json!({"package":id,"version":v,"state":status,"port":port(id)}))
+            rows.push(json!({"package":id,"version":v,"state":status,"port":ports.get(id)}))
         }
         Ok(json!({"root":self.root,"auto_update":s.automatic,"packages":rows}))
     }

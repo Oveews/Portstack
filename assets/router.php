@@ -5,7 +5,7 @@ $uri = rawurldecode(explode('?', $_SERVER['REQUEST_URI'], 2)[0]);
 $reject = static function () { http_response_code(404); exit('Not found'); };
 if (str_contains($uri, '\\') || str_contains($uri, ':') || str_contains($uri, "\0") || preg_match('~(?:^|/)\.~', $uri)) { $reject(); }
 if (str_starts_with($uri, '/__portstack/')) {
-    if ($uri !== '/__portstack/adminer.php' || $host !== '127.0.0.1:8000' || $_SERVER['REMOTE_ADDR'] !== '127.0.0.1') { $reject(); }
+    if ($uri !== '/__portstack/adminer.php' || $host !== ('127.0.0.1:' . (int) $_SERVER['SERVER_PORT']) || $_SERVER['REMOTE_ADDR'] !== '127.0.0.1') { $reject(); }
     ini_set('session.cookie_path', '/__portstack/');
     ini_set('session.use_strict_mode', '1');
     $_SERVER['PHP_SELF'] = $_SERVER['SCRIPT_NAME'] = '/__portstack/adminer.php';

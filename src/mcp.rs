@@ -11,7 +11,25 @@ use std::{
     },
     thread,
 };
-const TOOLS: [(&str, &str); 12] = [
+const TOOLS: [(&str, &str); 18] = [
+    ("list_projects", "List imported project profiles."),
+    (
+        "project_status",
+        "Show a project profile, pins, service health, and last failure.",
+    ),
+    (
+        "preview_project",
+        "Preview commands, missing runtimes and required services. Returns the profile digest for start_project.",
+    ),
+    (
+        "start_project",
+        "Start a trusted project after reviewing its preview and supplying its profile digest.",
+    ),
+    (
+        "stop_project",
+        "Stop project processes and its gateway, keeping shared services running.",
+    ),
+    ("project_log", "Read the last 16 KiB of project output."),
     ("restart_service", "Restart one managed local service."),
     (
         "list_sites",
@@ -61,7 +79,14 @@ const TOOLS: [(&str, &str); 12] = [
 fn schema(name: &str) -> Value {
     let mut props = json!({});
     let mut required = Vec::new();
-    if !matches!(name, "stack_status" | "list_sites") {
+    if project_tool(name) && name != "list_projects" {
+        props["project"] = json!({"type":"string"});
+        required.push("project");
+        if name == "start_project" {
+            props["profile_digest"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+            required.push("profile_digest");
+        }
+    } else if !matches!(name, "stack_status" | "list_sites" | "list_projects") {
         let ids = if name.starts_with("db_") {
             vec!["postgres", "mariadb", "mysql"]
         } else if matches!(
@@ -96,6 +121,30 @@ fn call(s: &Stack, name: &str, args: &Value) -> Result<String> {
         ensure!(ids.iter().any(|v| v == id), "Unsupported package {id}")
     }
     match name {
+        "list_projects" => crate::projects::command(s, &["list"]),
+        "project_status" | "preview_project" | "start_project" | "stop_project" | "project_log" => {
+            let project = args["project"].as_str().context("Missing project")?;
+            if name == "start_project" {
+                crate::projects::command(
+                    s,
+                    &[
+                        "start",
+                        project,
+                        args["profile_digest"]
+                            .as_str()
+                            .context("Preview this project first")?,
+                    ],
+                )
+            } else {
+                let action = match name {
+                    "project_status" => "status",
+                    "preview_project" => "preview",
+                    "stop_project" => "stop",
+                    _ => "log",
+                };
+                crate::projects::command(s, &[action, project])
+            }
+        }
         "list_sites" => Ok(serde_json::to_string(&s.sites()?)?),
         "restart_service" => s.restart(id),
         "stack_status" => Ok(s.status()?.to_string()),
@@ -114,7 +163,41 @@ fn call(s: &Stack, name: &str, args: &Value) -> Result<String> {
 fn err(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-fn request(s: &Stack, v: Value, phase: &mut u8) -> Option<Value> {
+fn project_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_projects"
+            | "project_status"
+            | "preview_project"
+            | "start_project"
+            | "stop_project"
+            | "project_log"
+    )
+}
+#[derive(Default)]
+struct Scope {
+    readonly: bool,
+    project: Option<String>,
+}
+impl Scope {
+    fn allows(&self, name: &str) -> bool {
+        (self.project.is_none() || project_tool(name))
+            && (!self.readonly
+                || matches!(
+                    name,
+                    "list_projects"
+                        | "project_status"
+                        | "preview_project"
+                        | "project_log"
+                        | "stack_status"
+                        | "list_sites"
+                        | "check_update"
+                        | "service_log"
+                        | "db_list"
+                ))
+    }
+}
+fn request(s: &Stack, v: Value, phase: &mut u8, scope: &Scope) -> Option<Value> {
     let id = &v["id"];
     let method = v["method"].as_str();
     if v["jsonrpc"] != "2.0" || method.is_none() {
@@ -141,15 +224,23 @@ fn request(s: &Stack, v: Value, phase: &mut u8) -> Option<Value> {
         "ping" => json!({}),
         _ if *phase != 2 => return Some(err(id, -32002, "Initialize the session first")),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().map(|(n,d)|json!({"name":n,"description":d,"inputSchema":schema(n)})).collect::<Vec<_>>() })
+            json!({"tools":TOOLS.iter().filter(|(n,_)|scope.allows(n)).map(|(n,d)|json!({"name":n,"description":d,"inputSchema":schema(n)})).collect::<Vec<_>>() })
         }
         "tools/call" => {
             let name = v["params"]["name"].as_str().unwrap_or("");
-            if !TOOLS.iter().any(|(n, _)| *n == name) {
+            if !scope.allows(name) || !TOOLS.iter().any(|(n, _)| *n == name) {
                 return Some(err(id, -32602, "Unknown tool"));
             }
             let empty = json!({});
-            match call(s, name, v["params"].get("arguments").unwrap_or(&empty)) {
+            let args = v["params"].get("arguments").unwrap_or(&empty);
+            let result = match (&scope.project, name) {
+                (Some(n), "list_projects") => Ok(json!([n]).to_string()),
+                (Some(n), _) if args["project"].as_str() != Some(n.as_str()) => {
+                    Err(anyhow::anyhow!("Outside this connection's project scope"))
+                }
+                _ => call(s, name, args),
+            };
+            match result {
                 Ok(t) => json!({"content":[{"type":"text","text":t}],"isError":false}),
                 Err(e) => {
                     json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true})
@@ -160,9 +251,23 @@ fn request(s: &Stack, v: Value, phase: &mut u8) -> Option<Value> {
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn serve(s: &Stack) -> Result<()> {
-    session(s, io::stdin().lock(), io::stdout(), |v| {
-        request(s, v, &mut 2)
+pub fn serve(s: &Stack, opts: &[&str]) -> Result<()> {
+    let mut scope = Scope::default();
+    let mut options = opts.iter();
+    while let Some(opt) = options.next() {
+        match *opt {
+            "--read-only" => scope.readonly = true,
+            "--project" => {
+                let n = *options.next().context("Missing project name")?;
+                crate::projects::command(s, &["status", n])?;
+                scope.project = Some(n.into());
+            }
+            _ => bail!("Unknown MCP option {opt}"),
+        }
+    }
+
+    session(s, io::stdin().lock(), io::stdout(), &scope, |v| {
+        request(s, v, &mut 2, &scope)
     })
 }
 
@@ -212,12 +317,13 @@ fn session(
     s: &Stack,
     mut reader: impl BufRead,
     writer: impl Write + Send,
+    scope: &Scope,
     dispatch: impl Fn(Value) -> Option<Value> + Sync,
 ) -> Result<()> {
     let mut phase = 0;
     let writer = Mutex::new(writer);
     let active = Mutex::new(HashMap::<String, Cancel>::new());
-    thread::scope(|scope| {
+    thread::scope(|workers| {
         let outcome = (|| -> Result<()> {
             loop {
                 let v: Value = match frame(&mut reader)? {
@@ -272,7 +378,7 @@ fn session(
                     pending.insert(key.clone(), token.clone());
                     drop(pending);
                     let (active, writer, dispatch) = (&active, &writer, &dispatch);
-                    scope.spawn(move || {
+                    workers.spawn(move || {
                         let response = with_cancel(Some(token.clone()), || dispatch(v));
                         if let Some(r) = response {
                             if !token.load(Ordering::Acquire) {
@@ -283,7 +389,7 @@ fn session(
                     });
                     continue;
                 }
-                if let Some(r) = request(s, v, &mut phase) {
+                if let Some(r) = request(s, v, &mut phase, scope) {
                     send(&writer, &r)?;
                 }
             }
@@ -320,6 +426,7 @@ mod tests {
                     },
                     io::BufReader::new(server.try_clone()?),
                     server,
+                    &Scope::default(),
                     |v| {
                         started.send(()).unwrap();
                         while crate::operation::check_cancelled().is_ok() {

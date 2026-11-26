@@ -48,7 +48,14 @@ impl Terminal {
         for (k, v) in stack.environment()? {
             c.env(k, v)
         }
-        let child = pair.slave.spawn_command(c)?;
+        let mut child = pair.slave.spawn_command(c)?;
+        if let Some(pid) = child.process_id() {
+            if let Err(e) = stack.record_terminal(pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
         drop(pair.slave);
         let mut read = pair.master.try_clone_reader()?;
         let writer = Arc::new(Mutex::new(pair.master.take_writer()?));

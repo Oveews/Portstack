@@ -80,7 +80,7 @@ fn cmd(p: impl AsRef<Path>) -> Command {
 fn run(c: &mut Command) -> Result<String> {
     run_with_timeout(c, Duration::from_secs(300))
 }
-fn run_with_timeout(c: &mut Command, timeout: Duration) -> Result<String> {
+pub(crate) fn run_with_timeout(c: &mut Command, timeout: Duration) -> Result<String> {
     let out = crate::operation::output(c, timeout, 8 << 20)?;
     ensure!(
         out.status.success(),
@@ -101,6 +101,21 @@ fn slash(p: &Path) -> String {
 pub fn is_db(id: &str) -> bool {
     matches!(id, "mariadb" | "mysql" | "postgres")
 }
+pub(crate) fn database_identifier(id: &str, name: &str) -> Result<String> {
+    ensure!(is_db(id), "Choose postgres, mariadb or mysql");
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 63
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "Use a database name starting with a letter, followed by letters, digits or underscores (63 characters maximum)"
+    );
+    Ok(if id == "postgres" {
+        format!("\"{name}\"")
+    } else {
+        format!("\u{60}{name}\u{60}")
+    })
+}
 fn same_file(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
@@ -108,6 +123,47 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 impl Stack {
+    pub fn record_terminal(&self, pid: u32) -> Result<()> {
+        let Some((_, exe, created)) = Handle::inspect(pid, 0)? else {
+            return Ok(());
+        };
+        ensure!(
+            same_file(&exe, &crate::catalog::sys("cmd.exe")),
+            "Unexpected terminal executable"
+        );
+        let dir = self.root.join("run/terminals");
+        fs::create_dir_all(&dir)?;
+        atomic(
+            &dir.join(format!("{pid}-{created}.json")),
+            &serde_json::to_vec(&Instance { pid, created })?,
+        )
+    }
+    pub(crate) fn active_terminal_pids(&self) -> Result<Vec<u32>> {
+        let dir = self.root.join("run/terminals");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if !item.file_type()?.is_file() {
+                continue;
+            }
+            let path = item.path();
+            if path.extension().is_none_or(|s| s != "json") {
+                continue;
+            }
+            if let Some(rec) = read_optional::<Instance>(&path)? {
+                if let Some((_, exe, created)) = Handle::inspect(rec.pid, 0)? {
+                    if created == rec.created && same_file(&exe, &crate::catalog::sys("cmd.exe")) {
+                        ids.push(rec.pid);
+                        continue;
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
     fn record(&self, id: &str) -> PathBuf {
         self.root.join(format!("run/{id}.json"))
     }
@@ -150,8 +206,9 @@ impl Stack {
             ("server", "root")
         };
         Ok(format!(
-            "http://127.0.0.1:8000/__portstack/adminer.php?{driver}=127.0.0.1%3A{}&username={user}{}",
-            port(id).unwrap(),
+            "http://127.0.0.1:{}/__portstack/adminer.php?{driver}=127.0.0.1%3A{}&username={user}{}",
+            self.service_port("php")?.unwrap(),
+            self.service_port(id)?.unwrap(),
             if id == "postgres" { "&db=postgres" } else { "" }
         ))
     }
@@ -187,7 +244,7 @@ impl Stack {
         if id != "postgres" {
             let conf = format!(
                 "[client]\nuser=root\npassword={pass}\nhost=127.0.0.1\nport={}\nprotocol=TCP\n",
-                port(id).unwrap()
+                self.service_port(id)?.unwrap()
             );
             atomic(
                 &self.root.join(format!("config/{id}-client.ini")),
@@ -232,7 +289,7 @@ impl Stack {
                 run(cmd(helper)
                     .arg(format!("--datadir={}", cluster.display()))
                     .arg(format!("--password={pass}"))
-                    .arg(format!("--port={}", port(id).unwrap()))
+                    .arg(format!("--port={}", self.service_port(id)?.unwrap()))
                     .current_dir(base))?;
             }
             "mysql" => {
@@ -384,7 +441,9 @@ impl Stack {
     fn start_locked(&self, id: &str) -> Result<String> {
         validate(id)?;
         let base = self.package(id)?;
-        let port = port(id).context("Use a Portstack terminal to run this runtime")?;
+        let port = self
+            .service_port(id)?
+            .context("Use a Portstack terminal to run this runtime")?;
         if self.live(id)?.is_some() {
             return Ok(format!("{id} is already running"));
         }
@@ -540,7 +599,7 @@ impl Stack {
             self.root.join(format!("config/{id}-client.ini")).display()
         )
     }
-    fn db_cmd(&self, id: &str, dump: bool) -> Result<Command> {
+    pub(crate) fn db_cmd(&self, id: &str, dump: bool) -> Result<Command> {
         ensure!(is_db(id), "Choose postgres, mariadb or mysql");
         let bin = self.package(id)?.join("bin");
         if id == "postgres" {
@@ -549,7 +608,7 @@ impl Stack {
                 "-h",
                 "127.0.0.1",
                 "-p",
-                "5432",
+                &self.service_port(id)?.unwrap().to_string(),
                 "-U",
                 "postgres",
                 "-w",
@@ -570,7 +629,7 @@ impl Stack {
             Ok(c)
         }
     }
-    fn query(&self, id: &str, sql: &str) -> Result<String> {
+    pub(crate) fn query(&self, id: &str, sql: &str) -> Result<String> {
         self.query_timeout(id, sql, Duration::from_secs(60))
     }
     fn query_timeout(&self, id: &str, sql: &str, timeout: Duration) -> Result<String> {
@@ -584,6 +643,13 @@ impl Stack {
     }
     pub fn db(&self, action: &str, id: &str, name: Option<&str>) -> Result<String> {
         ensure!(is_db(id), "Choose postgres, mariadb or mysql");
+        if action == "backup" {
+            return Ok(self
+                .backup_database(id, name.context("A database name is required")?, None)?
+                .dump
+                .display()
+                .to_string());
+        }
         let _g = self.package_lock(id)?;
         ensure!(self.live(id)?.is_some(), "Start {id} first");
         if action == "list" {
@@ -607,42 +673,12 @@ impl Stack {
             return Ok(String::new());
         }
         let n = name.context("A database name is required")?;
-        ensure!(
-            !n.is_empty()
-                && n.len() <= 63
-                && n.bytes().next().unwrap().is_ascii_alphabetic()
-                && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "Use a database name starting with a letter, followed by letters, digits or underscores (63 characters maximum)"
-        );
+        let quoted = database_identifier(id, n)?;
         if action == "create" {
-            let quoted = if id == "postgres" {
-                format!("\"{n}\"")
-            } else {
-                format!("\u{60}{n}\u{60}")
-            };
             self.query(id, &format!("CREATE DATABASE {quoted}"))?;
             return Ok(format!("Created {n} on {id}"));
         }
-        ensure!(action == "backup", "Unknown database action {action}");
-        let dir = self.root.join("backups");
-        let out = tempfile::NamedTempFile::new_in(&dir)?;
-        let mut c = self.db_cmd(id, true)?;
-        if id != "postgres" {
-            c.args([
-                "--single-transaction",
-                "--routines",
-                "--events",
-                "--databases",
-            ]);
-        }
-        crate::operation::write_backup(c.arg(n), out.reopen()?)?;
-        out.as_file().sync_all()?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dest = dir.join(format!("{id}-{n}-{stamp}.sql"));
-        out.persist_noclobber(&dest)?;
-        Ok(dest.display().to_string())
+        bail!("Unknown database action {action}")
     }
     pub fn log_tail(&self, id: &str) -> Result<String> {
         validate(id)?;

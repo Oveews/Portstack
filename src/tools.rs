@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "python",
     "pip",
     "php",
+    "composer",
     "psql",
     "pg_dump",
     "mysql",
@@ -29,7 +30,7 @@ const COMMANDS: &[&str] = &[
     "httpd",
 ];
 const MARKER: &str = ".portstack-commands";
-fn app_dir() -> Result<PathBuf> {
+pub(crate) fn app_dir() -> Result<PathBuf> {
     Ok(env::current_exe()?
         .parent()
         .context("Missing executable directory")?
@@ -112,8 +113,10 @@ fn edit_path(old: &str, dir: &str, add: bool) -> String {
     }
 }
 pub fn path_action(action: &str) -> Result<String> {
-    let root = RegKey::predef(HKEY_CURRENT_USER);
-    let reg = root.open_subkey_with_flags(
+    path_at(&app_dir()?, action)
+}
+pub(crate) fn path_at(app: &Path, action: &str) -> Result<String> {
+    let reg = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
         "Environment",
         if action == "status" {
             KEY_READ
@@ -121,13 +124,30 @@ pub fn path_action(action: &str) -> Result<String> {
             KEY_READ | KEY_WRITE
         },
     )?;
-    let (message, changed) = path_entry(&reg, &app_dir()?, action)?;
+    let (message, changed) = path_entry(&reg, app, action)?;
     if changed {
         notify_environment();
     }
     Ok(message)
 }
 fn path_entry(reg: &RegKey, app: &Path, action: &str) -> Result<(String, bool)> {
+    change_path(reg, app, action, None)
+}
+pub(crate) fn relocate_path(old: &Path, new: &Path) -> Result<String> {
+    let reg = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
+    let (message, changed) = change_path(&reg, old, "move", Some(new))?;
+    if changed {
+        notify_environment();
+    }
+    Ok(message)
+}
+fn change_path(
+    reg: &RegKey,
+    app: &Path,
+    action: &str,
+    replacement: Option<&Path>,
+) -> Result<(String, bool)> {
     let dir = app.join("commands");
     let raw = match reg.get_raw_value("Path") {
         Ok(x) => x,
@@ -165,13 +185,42 @@ fn path_entry(reg: &RegKey, app: &Path, action: &str) -> Result<(String, bool)> 
         ));
     }
     ensure!(
-        action == "add" || action == "remove",
+        matches!(action, "add" | "remove" | "move"),
         "Use path add, remove or status"
     );
     if action == "add" {
         prepare_shims(app)?;
     }
-    let new = edit_path(&old, dir, action == "add");
+    let new = if let Some(replacement) = replacement {
+        if edit_path(&old, dir, false) == old {
+            return Ok(("The old installation had no user PATH entry.".into(), false));
+        }
+        let target = prepare_shims(replacement)?;
+        let target = target.to_str().context("Unsupported path encoding")?;
+        ensure!(
+            !target.contains(';'),
+            "Windows PATH entries cannot contain semicolons"
+        );
+        let mut seen = false;
+        old.split(';')
+            .filter_map(|s| {
+                if !s.is_empty()
+                    && (edit_path(s, dir, false).is_empty()
+                        || edit_path(s, target, false).is_empty())
+                {
+                    if seen {
+                        return None;
+                    }
+                    seen = true;
+                    return Some(target);
+                }
+                Some(s)
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    } else {
+        edit_path(&old, dir, action == "add")
+    };
     if new != old {
         let bytes = new
             .encode_utf16()
@@ -185,6 +234,12 @@ fn path_entry(reg: &RegKey, app: &Path, action: &str) -> Result<(String, bool)> 
                 vtype: raw.vtype,
             },
         )?;
+    }
+    if action == "move" {
+        return Ok((
+            "Repaired the portable command entry in user PATH.".into(),
+            new != old,
+        ));
     }
     Ok((
         format!(
@@ -233,11 +288,20 @@ impl Stack {
         let npm = self.root.join("data/npm");
         fs::create_dir_all(&npm)?;
         paths.push(npm.clone());
+        paths.push(self.root.join("packages/composer"));
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         Ok(vec![
             ("PATH", env::join_paths(paths)?),
             ("PORTSTACK_ROOT", self.root.clone().into_os_string()),
             ("NPM_CONFIG_PREFIX", npm.into_os_string()),
+            (
+                "COMPOSER_HOME",
+                self.root.join("data/composer").into_os_string(),
+            ),
+            (
+                "COMPOSER_CACHE_DIR",
+                self.root.join("data/composer-cache").into_os_string(),
+            ),
             (
                 "NPM_CONFIG_CACHE",
                 self.root.join("data/npm-cache").into_os_string(),
@@ -257,7 +321,7 @@ impl Stack {
         let (id, program) = match name {
             "node" | "npm" | "npx" => ("node", "node.exe"),
             "python" | "pip" => ("python", "python.exe"),
-            "php" => ("php", "php.exe"),
+            "php" | "composer" => ("php", "php.exe"),
             "psql" => ("postgres", "bin/psql.exe"),
             "pg_dump" => ("postgres", "bin/pg_dump.exe"),
             "mysql" => ("mysql", "bin/mysql.exe"),
@@ -270,6 +334,11 @@ impl Stack {
         };
         let pkg = self.package(id)?;
         let mut c = Command::new(pkg.join(program));
+        if name == "composer" {
+            let phar = self.root.join("packages/composer/composer.phar");
+            ensure!(phar.is_file(), "Install Composer first");
+            c.arg(phar);
+        }
         if matches!(name, "npm" | "npx") {
             c.arg(pkg.join(format!("node_modules/npm/bin/{name}-cli.js")));
         }
@@ -308,9 +377,12 @@ impl Stack {
             .current_dir(self.root.join("www"))
             .envs(self.environment()?);
         if new_window {
-            c.creation_flags(0x10).spawn()?;
+            let child = c.creation_flags(0x10).spawn()?;
+            self.record_terminal(child.id())?;
         } else {
-            c.status()?;
+            let mut child = c.spawn()?;
+            self.record_terminal(child.id())?;
+            child.wait()?;
         }
         Ok(())
     }
@@ -340,7 +412,14 @@ mod tests {
         assert!(!path_entry(&reg, app.path(), "add")?.1);
         assert!(app.path().join("commands/npx.exe").is_file());
         assert_eq!(path_entry(&reg, app.path(), "status")?.0, "added");
-        assert!(path_entry(&reg, app.path(), "remove")?.1);
+        let moved = tempfile::tempdir()?;
+        fs::write(moved.path().join("portstack.exe"), b"moved image")?;
+        assert!(change_path(&reg, app.path(), "move", Some(moved.path()))?.1);
+        assert_eq!(path_entry(&reg, app.path(), "status")?.0, "absent");
+        assert_eq!(path_entry(&reg, moved.path(), "status")?.0, "added");
+        assert!(moved.path().join("commands/composer.exe").is_file());
+        assert!(!change_path(&reg, app.path(), "move", Some(moved.path()))?.1);
+        assert!(path_entry(&reg, moved.path(), "remove")?.1);
         let restored = reg.get_raw_value("Path")?;
         assert_eq!(restored.bytes, initial.bytes);
         assert_eq!(restored.vtype, initial.vtype);

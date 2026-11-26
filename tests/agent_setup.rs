@@ -29,6 +29,6 @@ fn moved_client_and_separate_workspace_are_used_by_setup_and_probe() {
     assert_eq!(entry["env"]["PORTSTACK_ROOT"], serde_json::json!(root));
     assert_eq!(entry["args"], serde_json::json!(["mcp"]));
     let result = run(&exe, &root, "test");
-    assert!(result.contains("12 tools"));
+    assert!(result.contains("18 tools"));
     assert!(result.contains(root.to_str().unwrap()));
 }

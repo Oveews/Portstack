@@ -70,7 +70,7 @@ fn curl() -> Command {
     ]);
     c
 }
-fn get(url: &str) -> Result<Vec<u8>> {
+pub(crate) fn get(url: &str) -> Result<Vec<u8>> {
     let out = operation::output(
         curl().args(["--max-time", "45", url]),
         Duration::from_secs(150),
@@ -111,8 +111,11 @@ pub struct Release {
 }
 fn scoop(id: &str) -> Result<Release> {
     let slug = if id == "postgres" { "postgresql" } else { id };
+    scoop_at(id, slug, "master")
+}
+fn scoop_at(id: &str, slug: &str, reference: &str) -> Result<Release> {
     let v = json(&format!(
-        "https://raw.githubusercontent.com/ScoopInstaller/Main/master/bucket/{slug}.json"
+        "https://raw.githubusercontent.com/ScoopInstaller/Main/{reference}/bucket/{slug}.json"
     ))?;
     let arch = &v["architecture"]["64bit"];
     let url = arch["url"]
@@ -173,7 +176,11 @@ fn node() -> Result<Release> {
         .context("No x64 LTS build")?;
     let tag = field(rec, "version")?;
     let version = tag.strip_prefix('v').context("Invalid Node tag")?;
+    node_release(version)
+}
+fn node_release(version: &str) -> Result<Release> {
     numbers(version)?;
+    let tag = format!("v{version}");
     let base = format!("https://nodejs.org/dist/{tag}");
     let folder = format!("node-{tag}-win-x64");
     let file = format!("{folder}.zip");
@@ -194,7 +201,6 @@ fn node() -> Result<Release> {
     })
 }
 fn python() -> Result<Release> {
-    use base64::Engine;
     let v = json("https://api.nuget.org/v3-flatcontainer/python/index.json")?;
     let version = v["versions"]
         .as_array()
@@ -206,6 +212,10 @@ fn python() -> Result<Release> {
         .max()
         .context("No stable Python")?
         .1;
+    python_release(version)
+}
+fn python_release(version: &str) -> Result<Release> {
+    use base64::Engine;
     let xml = String::from_utf8(get(&format!(
         "https://www.nuget.org/api/v2/Packages(Id='python',Version='{version}')"
     ))?)?;
@@ -276,6 +286,37 @@ fn mysql() -> Result<Release> {
         url: url.into(),
         hash: literal("$checksum")?.into(),
     })
+}
+pub(crate) fn pinned(id: &str, version: &str) -> Result<Release> {
+    numbers(version)?;
+    match id {
+        "node" => node_release(version),
+        "python" => python_release(version),
+        "php" => {
+            let current = scoop("php")?;
+            if current.version == version {
+                return Ok(current);
+            }
+            let matches = json(&format!(
+                "https://api.github.com/search/commits?q=repo:ScoopInstaller/Main+php%3A+{version}&per_page=15"
+            ))?;
+            for item in matches["items"]
+                .as_array()
+                .context("Missing Scoop version history")?
+            {
+                let sha = field(item, "sha")?;
+                if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let r = scoop_at("php", "php", sha)?;
+                if r.version == version {
+                    return Ok(r);
+                }
+            }
+            bail!("No verified PHP archive found for {version}")
+        }
+        _ => bail!("Use a Node, Python or PHP runtime pin"),
+    }
 }
 pub fn latest(id: &str) -> Result<Release> {
     validate(id)?;

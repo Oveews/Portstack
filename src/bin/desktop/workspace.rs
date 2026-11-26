@@ -141,12 +141,21 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
                 return;
             }
         };
+        let ports = match v.stack.service_ports() {
+            Ok(ports) => ports,
+            Err(e) => {
+                v.banner
+                    .set_text(&format!("Could not read service ports · {e}"));
+                v.banner.set_visible(true);
+                return;
+            }
+        };
         let free = !v.busy.get();
         let mut snapshot = Vec::with_capacity(rows.len());
         for (id, ..) in &rows {
             let installed = state.active.contains_key(*id);
             let live = installed && v.stack.live(id).is_ok_and(|p| p.is_some());
-            snapshot.push((installed, live, free));
+            snapshot.push((installed, live, free, ports.get(*id).copied()));
         }
         if generation.replace(v.generation.get()) == v.generation.get()
             && *previous.borrow() == snapshot
@@ -155,12 +164,12 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
         }
         let stopped = snapshot
             .iter()
-            .any(|(installed, live, _)| *installed && !live);
-        let running = snapshot.iter().any(|(_, live, _)| *live);
+            .any(|(installed, live, ..)| *installed && !live);
+        let running = snapshot.iter().any(|(_, live, ..)| *live);
         for (i, b) in bulk_actions.iter().enumerate() {
             b.set_enabled(free && if i == 0 { stopped } else { running });
         }
-        for ((id, info, install, start, stop, restart), &(installed, live, _)) in
+        for ((id, info, install, start, stop, restart), &(installed, live, _, endpoint)) in
             rows.iter().zip(&snapshot)
         {
             info.set_text(&format!(
@@ -172,7 +181,7 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
                 } else {
                     "Stopped"
                 },
-                port(id).unwrap()
+                endpoint.or_else(|| port(id)).unwrap()
             ));
             info.set_color(if live {
                 TextColor::Success
@@ -273,7 +282,10 @@ pub fn sites(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
             if let Some(host) = sel.selected().and_then(|i| names.borrow().get(i).cloned()) {
                 j.view.launch(&j.tx, "Opening project…", move |s| {
                     s.start(id)?;
-                    let url = format!("http://{host}:{}", port(id).unwrap());
+                    let port = s
+                        .service_port(id)?
+                        .ok_or_else(|| anyhow::anyhow!("No configured port for {id}"))?;
+                    let url = format!("http://{host}:{port}");
                     tools::open_url(&url)?;
                     Ok(url)
                 })
@@ -291,7 +303,7 @@ pub fn sites(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     type SitesSnapshot = anyhow::Result<(Vec<portstack::sites::Site>, Vec<&'static str>)>;
     let updates = ui.tasks().channel(move |(before, snapshot): (Option<String>, SitesSnapshot)| {
         reading.set(false);
-        if view.page.get() != 1 { return; }
+        if view.page.get() != SITES { return; }
         match snapshot {
         Ok((sites, running)) => {
             let impact_text = if running.is_empty() {
@@ -341,7 +353,7 @@ pub fn sites(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
         }
         }
     });
-    j.view.bind_refresh(1, move || {
+    j.view.bind_refresh(SITES, move || {
         let before = requested.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if before.is_some() || displayed.borrow().is_empty() {
             nginx.set_enabled(false);
@@ -412,7 +424,7 @@ pub fn environment(ui: &Ui, j: &Jobs, auto: &naui::Checkbox) -> naui::Result<Pan
         }
         Err(e) => status.set_text(&e.to_string()),
     };
-    j.view.bind_refresh(3, refresh);
+    j.view.bind_refresh(ENVIRONMENT, refresh);
     Ok(p)
 }
 pub fn agents(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
@@ -431,7 +443,7 @@ pub fn agents(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
     details.set_wrap(true);
     details.set_selectable(true);
     p.append(&details);
-    let explain = ui.label("Register the server and its service and database skills with Codex. Other MCP clients can use the configuration below.")?;
+    let explain = ui.label("Register the server and its skills with Codex. Choose read-only access for inspection, or full access for agents that should manage the workspace.")?;
     explain.set_wrap(true);
     p.append(&explain);
     let actions = ui.flow()?;
@@ -443,6 +455,11 @@ pub fn agents(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
             "status",
         ),
         ("Test MCP connection", "Testing the MCP connection…", "test"),
+        (
+            "Register read-only",
+            "Registering read-only access in Codex…",
+            "register-readonly",
+        ),
         (
             "Register with Codex",
             "Registering Portstack and skills with Codex…",
@@ -468,7 +485,7 @@ pub fn agents(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
                 let v = view.clone();
                 clipboard.set_text(&snippet, move |result| {
                     v.report(
-                        4,
+                        AGENTS,
                         if result.is_ok() {
                             "Configuration copied."
                         } else {
@@ -477,7 +494,7 @@ pub fn agents(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
                     )
                 });
             }
-            Err(e) => view.report(4, &format!("{e:#}")),
+            Err(e) => view.report(AGENTS, &format!("{e:#}")),
         });
         config.append(&button);
     }
@@ -606,7 +623,7 @@ pub fn terminal(ui: &Ui, j: &Jobs, selected: Rc<Cell<usize>>) -> naui::Result<Pa
         Ok("Opened the workspace terminal.".into())
     });
     ui.tasks().every(Duration::from_millis(200), move || {
-        if selected.get() != 2 {
+        if selected.get() != TERMINAL {
             return;
         }
         if !initialized.get() {

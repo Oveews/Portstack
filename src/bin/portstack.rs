@@ -17,7 +17,11 @@ const HELP: &str = r#"Portstack · portable Windows development stack
   portstack db list|console ENGINE      List databases or open its SQL console
   portstack db create ENGINE NAME      Create an empty database
   portstack db backup ENGINE NAME      Write a SQL dump under backups
-  portstack mcp                        Start the stdio MCP server
+  portstack project import PATH|init NAME|list  Register a checkout or create a profile
+  portstack project preview|start|stop|status|log|open|terminal|https|trust NAME
+  portstack mcp [--read-only] [--project NAME]  Start an optionally scoped stdio MCP server
+  portstack app check|apply|rollback      Manage signed Portstack releases
+  portstack composer install|status       Manage portable Composer
   portstack agents status|test|register   Inspect, test or register the server and skills for Codex
   portstack agents json|toml|skills       Show client configuration or bundled skill location
   portstack agents permissions|protect|restore   Inspect, restrict or restore Windows folder access
@@ -47,6 +51,10 @@ fn execute() -> Result<()> {
         return Stack { root: p }.shell(false);
     }
     let s = Stack::open()?;
+    if let Some(msg) = portstack::transfer::dispatch(&s, &a)? {
+        println!("{msg}");
+        return Ok(());
+    }
     match a.as_slice() {
         ["status"] => println!("{}", serde_json::to_string_pretty(&s.status()?)?),
         ["add" | "install", p] => println!("{}", s.install(p, false)?),
@@ -91,7 +99,21 @@ fn execute() -> Result<()> {
         ["db", action @ ("create" | "backup"), p, name] => {
             println!("{}", s.db(action, p, Some(name))?)
         }
-        ["mcp"] => portstack::mcp::serve(&s)?,
+        ["mcp", opts @ ..] => portstack::mcp::serve(&s, opts)?,
+        ["project-host", name, digest, nonce] => {
+            portstack::projects::supervise(&s, name, digest, nonce)?
+        }
+        ["project", args @ ..] => println!("{}", portstack::projects::command(&s, args)?),
+        ["app", args @ ..] => {
+            let mut a = vec!["update"];
+            a.extend_from_slice(args);
+            println!("{}", portstack::extras::command(&s, &a)?)
+        }
+        ["composer", args @ ..] => {
+            let mut a = vec!["composer"];
+            a.extend_from_slice(args);
+            println!("{}", portstack::extras::command(&s, &a)?)
+        }
         ["agents", action] => println!("{}", portstack::agents::command(&s, action)?),
         _ => bail!("Unrecognized arguments. Run portstack help."),
     }
