@@ -2,7 +2,12 @@ use crate::{Stack, catalog::IDS};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-const TOOLS: [(&str, &str); 10] = [
+const TOOLS: [(&str, &str); 12] = [
+    ("restart_service", "Restart one managed local service."),
+    (
+        "list_sites",
+        "List project folders, document roots and .localhost hostnames.",
+    ),
     (
         "stack_status",
         "Show package versions, service states, local ports and portable root.",
@@ -47,10 +52,13 @@ const TOOLS: [(&str, &str); 10] = [
 fn schema(name: &str) -> Value {
     let mut props = json!({});
     let mut required = Vec::new();
-    if name != "stack_status" {
+    if !matches!(name, "stack_status" | "list_sites") {
         let ids = if name.starts_with("db_") {
             vec!["postgres", "mariadb", "mysql"]
-        } else if matches!(name, "start_service" | "stop_service" | "service_log") {
+        } else if matches!(
+            name,
+            "start_service" | "restart_service" | "stop_service" | "service_log"
+        ) {
             vec!["php", "mariadb", "postgres", "mysql", "apache", "nginx"]
         } else {
             IDS.to_vec()
@@ -79,6 +87,8 @@ fn call(s: &Stack, name: &str, args: &Value) -> Result<String> {
         ensure!(ids.iter().any(|v| v == id), "Unsupported package {id}")
     }
     match name {
+        "list_sites" => Ok(serde_json::to_string(&s.sites()?)?),
+        "restart_service" => s.restart(id),
         "stack_status" => Ok(s.status()?.to_string()),
         "check_update" => Ok(s.check(id)?.to_string()),
         "install_package" => s.install(id, false),

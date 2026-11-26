@@ -1,11 +1,16 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use portstack::{Stack, catalog::IDS};
 const HELP: &str = r#"Portstack · portable Windows development stack
   portstack status                     Show active versions, services and ports
   portstack add PACKAGE                Install or update a runtime
   portstack check [PACKAGE]            Compare active and published versions
   portstack update PACKAGE             Update an installed runtime
-  portstack start|stop|log PACKAGE     Control a service or read its latest log
+  portstack start|stop|restart PACKAGE|all     Control a service or read its latest log
+  portstack db manage ENGINE           Launch Adminer for the local engine
+  portstack site list|apply            Discover project hosts or refresh web servers
+  portstack site add NAME              Create www/NAME and apply its .localhost host
+  portstack path add|remove|status     Manage portable tool commands in user PATH
+  portstack log PACKAGE                Read latest service log
   portstack shell                      Open a terminal with the portable tools
   portstack auto on|off                Set the desktop automatic-update policy
   portstack maintain                   Apply the automatic-update policy once
@@ -17,11 +22,26 @@ const HELP: &str = r#"Portstack · portable Windows development stack
 Packages: node, python, php, mariadb, postgres, mysql, apache, nginx
 Root: executable directory, or the absolute path in PORTSTACK_ROOT."#;
 fn execute() -> Result<()> {
+    if let Some(code) = portstack::tools::forward_shim()? {
+        std::process::exit(code)
+    }
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().as_deref() == Some(std::ffi::OsStr::new("tool")) {
+        let name = raw.next().context("A command is required")?;
+        std::process::exit(
+            Stack::open()?.run_tool(name.to_str().context("Invalid command")?, raw)?,
+        );
+    }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let a = args.iter().map(String::as_str).collect::<Vec<_>>();
     if matches!(a.as_slice(), [] | ["help" | "--help" | "-h"]) {
         println!("{HELP}");
         return Ok(());
+    }
+    if let ["shell-at", path] = a.as_slice() {
+        let p = std::path::PathBuf::from(path);
+        anyhow::ensure!(p.is_absolute(), "Absolute workspace path required");
+        return Stack { root: p }.shell(false);
     }
     let s = Stack::open()?;
     match a.as_slice() {
@@ -43,6 +63,17 @@ fn execute() -> Result<()> {
             if failed {
                 bail!("Some release checks failed")
             }
+        }
+        [action @ ("start" | "stop" | "restart"), "all"] => println!("{}", s.group(action)?),
+        ["restart", p] => println!("{}", s.restart(p)?),
+        ["path", action] => println!("{}", portstack::tools::path_action(action)?),
+        ["site", "list"] => println!("{}", serde_json::to_string_pretty(&s.sites()?)?),
+        ["site", "add", name] => println!("{}", s.add_site(name)?),
+        ["site", "apply"] => println!("{}", s.apply_sites()?),
+        ["db", "manage", id] => {
+            let url = s.adminer_url(id)?;
+            portstack::tools::open_url(&url)?;
+            println!("{url}");
         }
         ["start", p] => println!("{}", s.start(p)?),
         ["stop", p] => println!("{}", s.stop(p)?),

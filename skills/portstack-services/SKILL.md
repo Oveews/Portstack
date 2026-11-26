@@ -9,4 +9,6 @@ Use `check_update` to compare releases. For a requested install use `install_pac
 
 Node and Python are terminal runtimes. Open a fresh `portstack shell` after changing versions so PATH resolves to the active tools. For PHP sites, put files under the returned root's `www` directory, start PHP, and start the requested web server. Read `service_log` after a failed start. A port conflict can belong to another development stack. Only stop a service identified as running in this Portstack root.
 
+Use `restart_service` for one service. `list_sites` returns discovered .localhost names and document roots. After adding or renaming folders in www, `portstack site apply` regenerates the running web servers’ configurations and restarts them. nginx serves these hosts on 8080 and Apache on 8081.
+
 Automatic updates run while the desktop is open. The CLI command `portstack maintain` applies the same persisted preference once.

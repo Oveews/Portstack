@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+#[path = "desktop/workspace.rs"]
+mod workspace;
 use naui::{
     Align, Button, ButtonRole, GridCell as CellAt, Label, List, ListItem, Orientation, Padding,
     Settings, Sizing, Stack as Panel, TextArea, TextColor, TextInput, TextStyle, Track, Ui,
@@ -20,7 +22,7 @@ const NAMES: [&str; 8] = [
     "nginx",
 ];
 const DETAIL: [&str; 8] = [
-    "JavaScript runtime and npm",
+    "JavaScript runtime with npm and npx",
     "Python interpreter and pip",
     "PHP development server",
     "Relational database",
@@ -153,12 +155,12 @@ fn label(ui: &Ui, text: &str, style: TextStyle) -> naui::Result<Label> {
     Ok(l)
 }
 fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
-    let win = ui.window("Portstack", 980., 720.)?;
-    win.set_min_size(780., 610.);
+    let win = ui.window("Portstack", 1080., 820.)?;
+    win.set_min_size(850., 620.);
     let root = ui.grid()?;
     root.set_padding(Padding::all(24.));
     root.set_spacing(26., 20.);
-    root.set_column_track(0, Track::Fixed(209.));
+    root.set_column_track(0, Track::Fixed(186.));
     root.set_column_track(1, Track::FILL);
     root.set_row_track(1, Track::FILL);
     let banner = vpanel(ui, 2.)?;
@@ -170,23 +172,33 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     banner.append(&location);
     root.attach(&banner, CellAt::new(0, 0));
     let controls = row(ui)?;
-    let term = ui.button("Open terminal")?;
+    let term = ui.button("Full terminal")?;
+    let home = ui.button("Services")?;
+    controls.append(&home);
     let auto = ui.checkbox("Auto-update installed packages")?;
     auto.set_checked(stack.state().map(|s| s.automatic).unwrap_or(false));
     auto.set_tooltip(Some(
         "On launch and every hour while Portstack is open. Running services are skipped.",
     ));
     controls.append(&term);
-    controls.append(&auto);
+
     root.attach(&controls, CellAt::new(1, 0));
     let nav = vpanel(ui, 8.)?;
-    nav.append(&label(ui, "Packages", TextStyle::Heading)?);
+    nav.append(&label(ui, "Workspace", TextStyle::Heading)?);
     let list: List = ui.list()?;
-    list.set_items(&NAMES.iter().map(|n| ListItem::new(*n)).collect::<Vec<_>>());
+    list.set_items(
+        &["Services", "Project sites", "Terminal", "Environment"]
+            .into_iter()
+            .chain(NAMES)
+            .map(ListItem::new)
+            .collect::<Vec<_>>(),
+    );
     list.set_selected(0);
-    list.set_accessible_label(Some("Packages"));
+    list.set_accessible_label(Some("Workspace navigation"));
     nav.append(&list);
-    root.attach(&nav, CellAt::new(0, 1));
+    let sidebar = ui.scroll()?;
+    sidebar.set_child(&nav);
+    root.attach(&sidebar, CellAt::new(0, 1));
     let right = vpanel(ui, 13.)?;
     let title = label(ui, NAMES[0], TextStyle::LargeTitle)?;
     let category = ui.label(DETAIL[0])?;
@@ -230,16 +242,18 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     }
     db.append(&db_row);
     right.append(&db);
-    right.append(&ui.separator(Orientation::Horizontal)?);
-    right.append(&label(ui, "Activity", TextStyle::Heading)?);
+    let shell = vpanel(ui, 12.)?;
+    let activity = vpanel(ui, 6.)?;
+    activity.append(&ui.separator(Orientation::Horizontal)?);
+    activity.append(&label(ui, "Activity", TextStyle::Heading)?);
     let output = ui.text_area("")?;
     output.set_placeholder("Package actions and service output appear here.");
     output.set_read_only(true);
     output.set_accessible_label(Some("Activity"));
     output.set_sizing(Sizing::new().min_height(112.).max_height(230.));
-    right.append(&output);
+    activity.append(&output);
     let scroll = ui.scroll()?;
-    scroll.set_child(&right);
+    scroll.set_child(&shell);
     root.attach(&scroll, CellAt::new(1, 1));
     let v = View {
         stack,
@@ -266,14 +280,56 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
             v.refresh()
         }
     });
+    let selected = Rc::new(Cell::new(0usize));
+    let jobs = workspace::Jobs {
+        view: v.clone(),
+        tx: tx.clone(),
+    };
+    let dashboard = workspace::dashboard(ui, &jobs)?;
+    let sites = workspace::sites(ui, &jobs)?;
+    let terminal = workspace::terminal(ui, &jobs, selected.clone())?;
+    let environment = workspace::environment(ui, &jobs, &auto)?;
+    let pages = vec![dashboard, sites, terminal, environment, right];
+    for (i, p) in pages.iter().enumerate() {
+        p.set_visible(i == 0);
+        shell.append(p)
+    }
+    shell.append(&activity);
+    let tools = row(ui)?;
+    let open = ui.button("Open Adminer")?;
+    let copy = ui.button("Copy password")?;
+    tools.append(&open);
+    tools.append(&copy);
+    v.db.append(&tools);
+    workspace::manage(
+        ui,
+        &jobs,
+        &open,
+        &copy,
+        Rc::new({
+            let v = v.clone();
+            move || v.id()
+        }),
+    );
     list.on_select({
         let v = v.clone();
+        let selected = selected.clone();
         move |sel| {
             if let Some(&i) = sel.first() {
-                v.selected.set(i);
-                v.refresh()
+                selected.set(i);
+                for (j, p) in pages.iter().enumerate() {
+                    p.set_visible(j == i.min(4))
+                }
+                if i >= 4 {
+                    v.selected.set(i - 4);
+                    v.refresh()
+                }
             }
         }
+    });
+    home.on_click({
+        let list = list.clone();
+        move || list.select(0)
     });
     term.on_click({
         let v = v.clone();

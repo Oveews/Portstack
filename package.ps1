@@ -17,6 +17,8 @@ try {
     Copy-Item "$release/PortstackDesktop.exe","$release/portstack.exe","$PSScriptRoot/README.md" $bundle
     Copy-Item "$PSScriptRoot/skills" $bundle -Recurse
     $licenses = Join-Path $bundle 'third-party'
+    New-Item -ItemType Directory -Path (Join-Path $licenses 'Adminer') -Force | Out-Null
+    Copy-Item "$PSScriptRoot/vendor/adminer/LICENSE*","$PSScriptRoot/vendor/adminer/NOTICE" (Join-Path $licenses 'Adminer')
     foreach ($pkg in $metadata.packages) {
         if (!$pkg.source) { continue }
         $folder = Split-Path $pkg.manifest_path

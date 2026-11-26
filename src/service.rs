@@ -129,6 +129,29 @@ impl Stack {
     pub fn live(&self, id: &str) -> Result<Option<Instance>> {
         Ok(self.checked_handle(id, 0)?.map(|p| p.0))
     }
+    pub fn db_password(&self, id: &str) -> Result<String> {
+        ensure!(
+            is_db(id) && self.live(id)?.is_some(),
+            "Start the database first"
+        );
+        self.password(id)
+    }
+    pub fn adminer_url(&self, id: &str) -> Result<String> {
+        ensure!(is_db(id), "Choose postgres, mysql or mariadb");
+        self.package("php").context("Install PHP to use Adminer")?;
+        self.start(id)?;
+        self.start("php")?;
+        let (driver, user) = if id == "postgres" {
+            ("pgsql", "postgres")
+        } else {
+            ("server", "root")
+        };
+        Ok(format!(
+            "http://127.0.0.1:8000/__portstack/adminer.php?{driver}=127.0.0.1%3A{}&username={user}{}",
+            port(id).unwrap(),
+            if id == "postgres" { "&db=postgres" } else { "" }
+        ))
+    }
     fn password(&self, id: &str) -> Result<String> {
         let p = self.root.join(format!("config/{id}.key"));
         match fs::read_to_string(&p) {
@@ -239,8 +262,7 @@ impl Stack {
         let mut c = cmd(base.join(executable(id)));
         c.current_dir(base);
         let data = self.data(id);
-        let site = slash(&self.root.join("www"));
-        let log = slash(&self.log(id));
+
         match id {
             "mysql" | "mariadb" => {
                 c.arg("--no-defaults")
@@ -273,36 +295,85 @@ impl Stack {
                         c.arg("-d").arg(format!("extension={ext}"));
                     }
                 }
+                c.arg("-d").arg(format!(
+                    "session.save_path={}",
+                    self.root.join("run/sessions").display()
+                ));
                 c.arg("-S")
                     .arg(format!("127.0.0.1:{port}"))
                     .arg("-t")
-                    .arg(self.root.join("www"));
+                    .arg(self.root.join("www"))
+                    .arg(self.php_router()?);
             }
-            "nginx" => {
-                let config = format!(
-                    "worker_processes 1;\npid nginx.pid;\nerror_log \"{log}\";\nevents {{ worker_connections 512; }}\nhttp {{ include \"{}/conf/mime.types\"; access_log off; server {{ listen 127.0.0.1:{port}; server_name localhost; root \"{site}\"; index index.php index.html; location / {{ try_files $uri $uri/ =404; }} location ~* \\.php(?:/|$) {{ proxy_pass http://127.0.0.1:8000; }} }} }}\n",
-                    slash(base)
-                );
-                atomic(&self.root.join("run/nginx.conf"), config.as_bytes())?;
-                self.nginx_args(&mut c)?;
-            }
-            "apache" => {
-                let config = format!(
-                    "ServerRoot \"{}\"\nServerName localhost\nListen 127.0.0.1:{port}\nPidFile \"{}\"\nErrorLog \"{log}\"\nLoadModule authz_core_module modules/mod_authz_core.so\nLoadModule dir_module modules/mod_dir.so\nLoadModule mime_module modules/mod_mime.so\nLoadModule proxy_module modules/mod_proxy.so\nLoadModule proxy_http_module modules/mod_proxy_http.so\nTypesConfig conf/mime.types\nDocumentRoot \"{site}\"\n<Directory \"{site}\">\nRequire all granted\nDirectoryIndex index.php index.html\n</Directory>\nProxyPassMatch \"(?i)^/(.*\\.php(?:/.*)?)$\" \"http://127.0.0.1:8000/$1\"\n",
-                    slash(base),
-                    slash(&self.root.join("run/apache.pid"))
-                );
-                let path = self.root.join("run/httpd.conf");
+            "apache" | "nginx" => {
+                let config = self.web_config(id, base, port)?;
+                let path = self.root.join(if id == "apache" {
+                    "run/httpd.conf"
+                } else {
+                    "run/nginx.conf"
+                });
                 atomic(&path, config.as_bytes())?;
-                c.arg("-d").arg(base).arg("-f").arg(path);
+                if id == "apache" {
+                    c.arg("-d").arg(base).arg("-f").arg(path);
+                } else {
+                    self.nginx_args(&mut c)?;
+                }
             }
             _ => bail!("{id} is a terminal runtime"),
         }
         Ok(c)
     }
-    pub fn start(&self, id: &str) -> Result<String> {
-        validate(id)?;
+    pub fn restart(&self, id: &str) -> Result<String> {
+        ensure!(port(id).is_some(), "Select a managed service");
         let _g = self.lock()?;
+        self.stop_locked(id)?;
+        self.start_locked(id)
+    }
+    pub fn group(&self, action: &str) -> Result<String> {
+        let _g = self.lock()?;
+        let state = self.state()?;
+        let mut ids = vec!["mariadb", "mysql", "postgres", "php", "nginx", "apache"];
+        if action == "stop" {
+            ids.reverse();
+        }
+        let mut messages = Vec::new();
+        let mut errors = false;
+        for id in ids {
+            if !state.active.contains_key(id) {
+                continue;
+            }
+            let result = match action {
+                "start" => self.start_locked(id),
+                "stop" => self.stop_locked(id),
+                "restart" => {
+                    if self.live(id)?.is_none() {
+                        continue;
+                    }
+                    self.stop_locked(id).and_then(|_| self.start_locked(id))
+                }
+                _ => bail!("Unknown service action"),
+            };
+            match result {
+                Ok(msg) => messages.push(msg),
+                Err(e) => {
+                    errors = true;
+                    messages.push(format!("{id}: {e:#}"));
+                }
+            }
+        }
+        if messages.is_empty() {
+            return Ok("No matching services.".into());
+        }
+        let text = messages.join("\n");
+        ensure!(!errors, "{text}");
+        Ok(text)
+    }
+    pub fn start(&self, id: &str) -> Result<String> {
+        let _g = self.lock()?;
+        self.start_locked(id)
+    }
+    fn start_locked(&self, id: &str) -> Result<String> {
+        validate(id)?;
         let base = self.package(id)?;
         let port = port(id).context("Use a Portstack terminal to run this runtime")?;
         if self.live(id)?.is_some() {
@@ -389,8 +460,11 @@ impl Stack {
         )
     }
     pub fn stop(&self, id: &str) -> Result<String> {
-        validate(id)?;
         let _g = self.lock()?;
+        self.stop_locked(id)
+    }
+    fn stop_locked(&self, id: &str) -> Result<String> {
+        validate(id)?;
         let Some((rec, h)) =
             self.checked_handle(id, if id == "php" { PROCESS_TERMINATE } else { 0 })?
         else {

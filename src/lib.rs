@@ -1,6 +1,9 @@
 pub mod catalog;
 pub mod mcp;
 pub mod service;
+pub mod sites;
+pub mod terminal;
+pub mod tools;
 use anyhow::{Context, Result, bail, ensure};
 use catalog::{IDS, executable, numbers, port, validate};
 use serde::{Deserialize, Serialize};
@@ -11,7 +14,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
 };
 use tempfile::NamedTempFile;
 
@@ -221,39 +223,5 @@ impl Stack {
             });
         }
         Ok(msgs)
-    }
-    pub fn shell(&self, new_window: bool) -> Result<()> {
-        use std::os::windows::process::CommandExt;
-        let mut paths = vec![env::current_exe()?.parent().unwrap().to_path_buf()];
-        let state = self.state()?;
-        for id in IDS {
-            if state.active.contains_key(id) {
-                let p = self.package(id)?;
-                paths.push(p.join(executable(id)).parent().unwrap().to_path_buf());
-                if id == "python" {
-                    paths.push(p.join("Scripts"))
-                }
-            }
-        }
-        let npm = self.root.join("data/npm");
-        fs::create_dir_all(&npm)?;
-        paths.push(npm.clone());
-        paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-        let mut c = Command::new(catalog::sys("cmd.exe"));
-        c.args(["/D", "/K"])
-            .env("PATH", env::join_paths(paths)?)
-            .env("PORTSTACK_ROOT", &self.root)
-            .env("NPM_CONFIG_PREFIX", npm)
-            .env("NPM_CONFIG_CACHE", self.root.join("data/npm-cache"))
-            .env("PIP_CACHE_DIR", self.root.join("data/pip-cache"))
-            .env("PYTHONUSERBASE", self.root.join("data/python-user"))
-            .env("PROMPT", "(portstack) $P$G")
-            .current_dir(self.root.join("www"));
-        if new_window {
-            c.creation_flags(0x10).spawn()?;
-        } else {
-            c.status()?;
-        }
-        Ok(())
     }
 }

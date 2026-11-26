@@ -1,6 +1,6 @@
 [package]
 name = "portstack"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -13,8 +13,11 @@ tempfile = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 naui = { version = "=0.20.1", features = ["self-contained"] }
 rand = "0.9"
+portable-pty = "0.9"
+vt100 = "0.16"
+winreg = "0.55"
 fs2 = "0.4"
-windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_Threading","Win32_System_ProcessStatus","Win32_UI_WindowsAndMessaging","Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_Threading","Win32_System_ProcessStatus","Win32_UI_WindowsAndMessaging","Win32_System_Console","Win32_UI_Shell"] }
 
 [profile.release]
 opt-level = 1
