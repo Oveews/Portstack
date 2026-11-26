@@ -1,7 +1,16 @@
+use crate::operation::{Cancel, with_cancel};
 use crate::{Stack, catalog::IDS};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 const TOOLS: [(&str, &str); 12] = [
     ("restart_service", "Restart one managed local service."),
     (
@@ -152,22 +161,209 @@ fn request(s: &Stack, v: Value, phase: &mut u8) -> Option<Value> {
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 pub fn serve(s: &Stack) -> Result<()> {
-    let mut phase = 0;
-    let mut out = io::stdout().lock();
-    for l in io::stdin().lock().lines() {
-        let l = l?;
-        if l.trim().is_empty() {
-            continue;
+    session(s, io::stdin().lock(), io::stdout(), |v| {
+        request(s, v, &mut 2)
+    })
+}
+
+const MAX_FRAME: usize = 64 * 1024;
+const MAX_CALLS: usize = 4;
+enum Frame {
+    Eof,
+    Oversize,
+    Message(Vec<u8>),
+}
+fn frame(reader: &mut impl BufRead) -> io::Result<Frame> {
+    let mut bytes = Vec::new();
+    let mut excess = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() && bytes.is_empty() && !excess {
+            return Ok(Frame::Eof);
         }
-        let response = match serde_json::from_str(&l) {
-            Ok(v) => request(s, v, &mut phase),
-            Err(_) => Some(err(&Value::Null, -32700, "Parse error")),
-        };
-        if let Some(r) = response {
-            serde_json::to_writer(&mut out, &r)?;
-            writeln!(out)?;
-            out.flush()?;
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let length = newline.unwrap_or(chunk.len());
+        let complete = newline.is_some() || chunk.is_empty();
+        if !excess && length <= MAX_FRAME - bytes.len() {
+            bytes.extend_from_slice(&chunk[..length]);
+        } else {
+            excess = true;
+        }
+        reader.consume(length + usize::from(newline.is_some()));
+        if complete {
+            return Ok(if excess {
+                Frame::Oversize
+            } else {
+                Frame::Message(bytes)
+            });
         }
     }
+}
+
+fn send(out: &Mutex<impl Write>, value: &Value) -> Result<()> {
+    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::to_writer(&mut *out, value)?;
+    writeln!(&mut *out)?;
+    out.flush()?;
     Ok(())
+}
+
+fn session(
+    s: &Stack,
+    mut reader: impl BufRead,
+    writer: impl Write + Send,
+    dispatch: impl Fn(Value) -> Option<Value> + Sync,
+) -> Result<()> {
+    let mut phase = 0;
+    let writer = Mutex::new(writer);
+    let active = Mutex::new(HashMap::<String, Cancel>::new());
+    thread::scope(|scope| {
+        let outcome = (|| -> Result<()> {
+            loop {
+                let v: Value = match frame(&mut reader)? {
+                    Frame::Eof => return Ok(()),
+                    Frame::Oversize => {
+                        send(
+                            &writer,
+                            &err(&Value::Null, -32600, "Request exceeds 64 KiB"),
+                        )?;
+                        continue;
+                    }
+                    Frame::Message(b) if b.iter().all(u8::is_ascii_whitespace) => continue,
+                    Frame::Message(b) => match serde_json::from_slice(&b) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            send(&writer, &err(&Value::Null, -32700, "Parse error"))?;
+                            continue;
+                        }
+                    },
+                };
+                let (method, id) = (v["method"].as_str(), &v["id"]);
+                if v["jsonrpc"] == "2.0"
+                    && method == Some("notifications/cancelled")
+                    && v.get("id").is_none()
+                {
+                    let key = v["params"]["requestId"].to_string();
+                    if let Some(t) = active.lock().unwrap().get(&key) {
+                        t.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
+                if v["jsonrpc"] == "2.0"
+                    && phase == 2
+                    && method == Some("tools/call")
+                    && v.get("id").is_some()
+                {
+                    if !(id.is_string() || id.is_i64() || id.is_u64()) {
+                        send(&writer, &err(&Value::Null, -32600, "Invalid request ID"))?;
+                        continue;
+                    }
+                    let key = id.to_string();
+                    let mut pending = active.lock().unwrap();
+                    if pending.len() >= MAX_CALLS || pending.contains_key(&key) {
+                        drop(pending);
+                        send(
+                            &writer,
+                            &err(id, -32000, "Too many active calls or duplicate request ID"),
+                        )?;
+                        continue;
+                    }
+                    let token = Arc::new(AtomicBool::new(false));
+                    pending.insert(key.clone(), token.clone());
+                    drop(pending);
+                    let (active, writer, dispatch) = (&active, &writer, &dispatch);
+                    scope.spawn(move || {
+                        let response = with_cancel(Some(token.clone()), || dispatch(v));
+                        if let Some(r) = response {
+                            if !token.load(Ordering::Acquire) {
+                                let _ = send(writer, &r);
+                            }
+                        }
+                        active.lock().unwrap().remove(&key);
+                    });
+                    continue;
+                }
+                if let Some(r) = request(s, v, &mut phase) {
+                    send(&writer, &r)?;
+                }
+            }
+        })();
+        for token in active.lock().unwrap().values() {
+            token.store(true, Ordering::Release);
+        }
+        outcome
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pending_call_can_be_pinged_and_cancelled() -> Result<()> {
+        use std::{
+            net::{TcpListener, TcpStream},
+            time::Duration,
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let (server, _) = listener.accept()?;
+        let mut replies = io::BufReader::new(client.try_clone()?);
+        let (started, ready) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let tmp = tempfile::tempdir()?;
+        thread::scope(|scope| -> Result<()> {
+            let service = scope.spawn(move || {
+                session(
+                    &Stack {
+                        root: tmp.path().into(),
+                    },
+                    io::BufReader::new(server.try_clone()?),
+                    server,
+                    |v| {
+                        started.send(()).unwrap();
+                        while crate::operation::check_cancelled().is_ok() {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        done.send(()).unwrap();
+                        Some(err(&v["id"], -32000, "cancelled"))
+                    },
+                )
+            });
+            let mut write = |value: Value| -> Result<()> {
+                serde_json::to_writer(&mut client, &value)?;
+                writeln!(client)?;
+                Ok(())
+            };
+            let mut read = || -> Result<Value> {
+                let mut line = String::new();
+                replies.read_line(&mut line)?;
+                Ok(serde_json::from_str(&line)?)
+            };
+            write(
+                json!({"id":1,"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            )?;
+            assert_eq!(read()?["id"], 1);
+            write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+            write(json!({"jsonrpc":"2.0","id":2,"method":"tools/call"}))?;
+            ready.recv_timeout(Duration::from_secs(2))?;
+            write(json!({"jsonrpc":"2.0","id":3,"method":"ping"}))?;
+            assert_eq!(read()?["id"], 3);
+            write(
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+            )?;
+            finished.recv_timeout(Duration::from_secs(2))?;
+            client.shutdown(std::net::Shutdown::Write)?;
+            service.join().unwrap()
+        })
+    }
+    #[test]
+    fn long_frame_is_discarded_and_following_frame_survives() {
+        let mut bytes = vec![b' '; MAX_FRAME + 1];
+        bytes.extend_from_slice(b"\n{}\n");
+        let mut reader = io::BufReader::with_capacity(127, bytes.as_slice());
+        assert!(matches!(frame(&mut reader).unwrap(), Frame::Oversize));
+        assert!(matches!(frame(&mut reader).unwrap(),Frame::Message(v) if v==b"{}"));
+        assert!(matches!(frame(&mut reader).unwrap(), Frame::Eof));
+    }
 }

@@ -18,6 +18,9 @@ const HELP: &str = r#"Portstack · portable Windows development stack
   portstack db create ENGINE NAME      Create an empty database
   portstack db backup ENGINE NAME      Write a SQL dump under backups
   portstack mcp                        Start the stdio MCP server
+  portstack agents status|test|register   Inspect, test or register the server and skills for Codex
+  portstack agents json|toml|skills       Show client configuration or bundled skill location
+  portstack agents permissions|protect|restore   Inspect, restrict or restore Windows folder access
 
 Packages: node, python, php, mariadb, postgres, mysql, apache, nginx
 Root: executable directory, or the absolute path in PORTSTACK_ROOT."#;
@@ -89,6 +92,7 @@ fn execute() -> Result<()> {
             println!("{}", s.db(action, p, Some(name))?)
         }
         ["mcp"] => portstack::mcp::serve(&s)?,
+        ["agents", action] => println!("{}", portstack::agents::command(&s, action)?),
         _ => bail!("Unrecognized arguments. Run portstack help."),
     }
     Ok(())

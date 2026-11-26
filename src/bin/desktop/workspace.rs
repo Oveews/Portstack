@@ -17,12 +17,13 @@ pub struct Jobs {
     pub tx: naui::Sender<String>,
 }
 impl Jobs {
-    fn action(
+    pub fn action(
         &self,
         b: &Button,
         progress: &'static str,
         f: impl Fn(Stack) -> anyhow::Result<String> + Send + Sync + 'static,
     ) {
+        self.view.gate(b);
         let j = self.clone();
         let f = std::sync::Arc::new(f);
         b.on_click(move || {
@@ -38,6 +39,8 @@ pub fn manage(
     copy: &Button,
     id: Rc<dyn Fn() -> &'static str>,
 ) {
+    jobs.view.gate(open);
+    jobs.view.gate(copy);
     let j = jobs.clone();
     let get = id.clone();
     open.set_tooltip(Some(
@@ -57,22 +60,27 @@ pub fn manage(
     let v = jobs.view.clone();
     copy.on_click(move || match v.stack.db_password(id()) {
         Ok(secret) => {
-            let out = v.output.clone();
+            let v = v.clone();
+            let page = v.page.get();
             clipboard.set_text(&secret, move |r| {
-                out.set_text(if r.is_ok() {
-                    "Database password copied."
-                } else {
-                    "Clipboard unavailable."
-                })
+                v.report(
+                    page,
+                    if r.is_ok() {
+                        "Database password copied."
+                    } else {
+                        "Clipboard unavailable."
+                    },
+                )
             })
         }
-        Err(e) => v.output.set_text(&format!("{e:#}")),
+        Err(e) => v.report(v.page.get(), &format!("{e:#}")),
     });
 }
 pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     let p = vpanel(ui, 12.)?;
     p.append(&label(ui, "Services", TextStyle::LargeTitle)?);
     let bulk = row(ui)?;
+    let mut bulk_actions = Vec::new();
     for (text, op) in [
         ("Start all", "start"),
         ("Stop all", "stop"),
@@ -83,7 +91,8 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
             b.set_role(ButtonRole::Primary)
         }
         j.action(&b, "Updating services…", move |s| s.group(op));
-        bulk.append(&b)
+        bulk.append(&b);
+        bulk_actions.push(b)
     }
     p.append(&bulk);
     let grid = ui.grid()?;
@@ -93,6 +102,11 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     for (i, (id, name)) in SERVICES.into_iter().enumerate() {
         let display = label(ui, name, TextStyle::Heading)?;
         let status = label(ui, "", TextStyle::Caption)?;
+        let install = ui.button("Install")?;
+        install.set_accessible_label(Some(&format!("Install {name}")));
+        j.action(&install, "Installing package…", move |s| {
+            s.install(id, false)
+        });
         let start = ui.button("Start")?;
         let stop = ui.button("Stop")?;
         let restart = ui.button("Restart")?;
@@ -105,19 +119,50 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
         j.action(&restart, "Restarting service…", move |s| s.restart(id));
         grid.attach(&display, CellAt::new(0, i));
         grid.attach(&status, CellAt::new(1, i));
-        grid.attach(&start, CellAt::new(2, i));
+        let primary = row(ui)?;
+        primary.append(&install);
+        primary.append(&start);
+        grid.attach(&primary, CellAt::new(2, i));
         grid.attach(&stop, CellAt::new(3, i));
         grid.attach(&restart, CellAt::new(4, i));
-        rows.push((id, status, start, stop, restart));
+        rows.push((id, status, install, start, stop, restart));
     }
     p.append(&grid);
     let v = j.view.clone();
+    let previous = RefCell::new(Vec::new());
+    let generation = Cell::new(0);
     let refresh = move || {
-        let Ok(state) = v.stack.state() else { return };
-        for (id, info, start, stop, restart) in &rows {
+        let state = match v.stack.state() {
+            Ok(state) => state,
+            Err(e) => {
+                v.banner
+                    .set_text(&format!("Could not read service status · {e}"));
+                v.banner.set_visible(true);
+                return;
+            }
+        };
+        let free = !v.busy.get();
+        let mut snapshot = Vec::with_capacity(rows.len());
+        for (id, ..) in &rows {
             let installed = state.active.contains_key(*id);
-            let live = v.stack.live(id).ok().flatten().is_some();
-            let free = !v.busy.get();
+            let live = installed && v.stack.live(id).is_ok_and(|p| p.is_some());
+            snapshot.push((installed, live, free));
+        }
+        if generation.replace(v.generation.get()) == v.generation.get()
+            && *previous.borrow() == snapshot
+        {
+            return;
+        }
+        let stopped = snapshot
+            .iter()
+            .any(|(installed, live, _)| *installed && !live);
+        let running = snapshot.iter().any(|(_, live, _)| *live);
+        for (i, b) in bulk_actions.iter().enumerate() {
+            b.set_enabled(free && if i == 0 { stopped } else { running });
+        }
+        for ((id, info, install, start, stop, restart), &(installed, live, _)) in
+            rows.iter().zip(&snapshot)
+        {
             info.set_text(&format!(
                 "{}  ·  {}",
                 if !installed {
@@ -134,13 +179,16 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
             } else {
                 TextColor::Secondary
             });
+            install.set_visible(!installed);
+            install.set_enabled(!installed && free);
+            start.set_visible(installed);
             start.set_enabled(installed && !live && free);
             stop.set_enabled(live && free);
             restart.set_enabled(live && free);
         }
+        *previous.borrow_mut() = snapshot;
     };
-    refresh();
-    ui.tasks().every(Duration::from_secs(1), refresh);
+    j.view.bind_refresh(0, refresh);
     p.append(&ui.separator(Orientation::Horizontal)?);
     p.append(&label(ui, "Database manager", TextStyle::Heading)?);
     let db = row(ui)?;
@@ -174,6 +222,10 @@ pub fn sites(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     )?;
     hint.set_wrap(true);
     p.append(&hint);
+    let impact = ui.label("Checking which web servers would restart…")?;
+    impact.set_wrap(true);
+    p.append(&impact);
+    let preferred: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let name = ui.text_input("")?;
     name.set_placeholder("Project name, e.g. shop");
     name.set_accessible_label(Some("Project name"));
@@ -184,11 +236,18 @@ pub fn sites(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     r.append(&add);
     r.append(&apply);
     p.append(&r);
+    j.view.gate(&add);
+    let pick_created = preferred.clone();
     let j2 = j.clone();
     add.on_click(move || {
         let n = name.text();
-        j2.view
-            .launch(&j2.tx, "Creating project…", move |s| s.add_site(&n))
+        let pick = pick_created.clone();
+        j2.view.launch(&j2.tx, "Creating project…", move |s| {
+            let result = s.add_site(&n)?;
+            *pick.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(format!("{}.localhost", n.to_ascii_lowercase()));
+            Ok(result)
+        })
     });
     j.action(&apply, "Applying hostnames…", |s| s.apply_sites());
     let selector = ui.combo_box()?;
@@ -206,6 +265,7 @@ pub fn sites(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     p.append(&r);
     let names = Rc::new(RefCell::new(Vec::<String>::new()));
     for (b, id) in [(&nginx, "nginx"), (&apache, "apache")] {
+        j.view.gate(b);
         let j = j.clone();
         let names = names.clone();
         let sel = selector.clone();
@@ -220,36 +280,101 @@ pub fn sites(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
             }
         })
     }
-    let stack = j.view.stack.clone();
-    let refresh = move || match stack.sites() {
-        Ok(sites) => {
+    let view = j.view.clone();
+    let stack = view.stack.clone();
+    let pending = Rc::new(Cell::new(false));
+    let reading = pending.clone();
+    let result_nginx = nginx.clone();
+    let result_apache = apache.clone();
+    let displayed = names.clone();
+    let requested = preferred.clone();
+    type SitesSnapshot = anyhow::Result<(Vec<portstack::sites::Site>, Vec<&'static str>)>;
+    let updates = ui.tasks().channel(move |(before, snapshot): (Option<String>, SitesSnapshot)| {
+        reading.set(false);
+        if view.page.get() != 1 { return; }
+        match snapshot {
+        Ok((sites, running)) => {
+            let impact_text = if running.is_empty() {
+                "Adding or applying projects will update the site list. No managed web servers are running.".to_owned()
+            } else {
+                format!("Adding or applying projects will restart {}.", running.join(" and "))
+            };
+            if impact.text() != impact_text { impact.set_text(&impact_text); }
             let hosts = sites.iter().map(|s| s.hostname.clone()).collect::<Vec<_>>();
-            if *names.borrow() != hosts {
-                selector.set_items(&hosts);
+            let mut target = preferred.lock().unwrap_or_else(|e| e.into_inner());
+            if target.as_ref().is_some_and(|host| Some(host) != before.as_ref() && !hosts.contains(host)) { return; }
+            let created = target.take();
+            drop(target);
+            let changed = *names.borrow() != hosts;
+            if changed || created.is_some() {
+                let keep = created.or_else(|| {
+                    selector
+                        .selected()
+                        .and_then(|i| names.borrow().get(i).cloned())
+                });
+                if changed {
+                    selector.set_items(&hosts);
+                }
                 if !hosts.is_empty() {
-                    selector.set_selected(0)
+                    let index = keep
+                        .and_then(|h| hosts.iter().position(|s| s == &h))
+                        .unwrap_or(0);
+                    selector.set_selected(index)
                 }
                 *names.borrow_mut() = hosts;
             }
             let selected = selector.selected().and_then(|i| sites.get(i));
-            root.set_text(
-                &selected
-                    .map(|s| s.document_root.display().to_string())
-                    .unwrap_or_else(|| "No projects in www yet.".into()),
-            );
-            nginx.set_enabled(selected.is_some());
-            apache.set_enabled(selected.is_some());
+            let path = selected
+                .map(|s| s.document_root.display().to_string())
+                .unwrap_or_else(|| "No projects in www yet.".into());
+            if root.text() != path {
+                root.set_text(&path);
+            }
+            let enabled = selected.is_some() && !view.busy.get();
+            result_nginx.set_enabled(enabled);
+            result_apache.set_enabled(enabled);
         }
-        Err(e) => root.set_text(&e.to_string()),
-    };
-    refresh();
-    ui.tasks().every(Duration::from_secs(2), refresh);
+        Err(e) => {
+            root.set_text(&format!("{e:#}"));
+            result_nginx.set_enabled(false);
+            result_apache.set_enabled(false);
+        }
+        }
+    });
+    j.view.bind_refresh(1, move || {
+        let before = requested.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if before.is_some() || displayed.borrow().is_empty() {
+            nginx.set_enabled(false);
+            apache.set_enabled(false);
+        }
+        if pending.replace(true) {
+            return;
+        }
+        let stack = stack.clone();
+        let updates = updates.clone();
+        std::thread::spawn(move || {
+            let snapshot = (|| {
+                let sites = stack.sites()?;
+                let mut running = Vec::new();
+                for (id, name) in [("apache", "Apache"), ("nginx", "nginx")] {
+                    if stack.live(id)?.is_some() {
+                        running.push(name);
+                    }
+                }
+                Ok((sites, running))
+            })();
+            let _ = updates.send((before, snapshot));
+        });
+    });
     Ok(p)
 }
 pub fn environment(ui: &Ui, j: &Jobs, auto: &naui::Checkbox) -> naui::Result<Panel> {
     let p = vpanel(ui, 12.)?;
     p.append(&label(ui, "Environment", TextStyle::LargeTitle)?);
     p.append(auto);
+    let cadence = ui.label("Checks on launch and hourly while Portstack is open. Running services keep their current version.")?;
+    cadence.set_wrap(true);
+    p.append(&cadence);
     p.append(&ui.separator(Orientation::Horizontal)?);
     p.append(&label(ui, "User PATH", TextStyle::Heading)?);
     let status = ui.label("")?;
@@ -267,17 +392,141 @@ pub fn environment(ui: &Ui, j: &Jobs, auto: &naui::Checkbox) -> naui::Result<Pan
     j.action(&remove, "Removing portable commands…", |_| {
         tools::path_action("remove")
     });
+    let auto = auto.clone();
+    let view = j.view.clone();
     let refresh = move || match tools::path_action("status") {
         Ok(s) => {
             let added = s == "added";
-            add.set_enabled(!added);
-            remove.set_enabled(added);
-            status.set_text(if added{"Portable commands are on your user PATH."}else{"Make Portstack, Node, npm, npx, Python, PHP and database clients available in new terminals."});
+            let free = !view.busy.get();
+            auto.set_enabled(free);
+            add.set_enabled(!added && free);
+            remove.set_enabled(added && free);
+            let message = if added {
+                "Portable commands are on your user PATH."
+            } else {
+                "Make Portstack, Node, npm, npx, Python, PHP and database clients available in new terminals."
+            };
+            if status.text() != message {
+                status.set_text(message);
+            }
         }
         Err(e) => status.set_text(&e.to_string()),
     };
-    refresh();
-    ui.tasks().every(Duration::from_secs(3), refresh);
+    j.view.bind_refresh(3, refresh);
+    Ok(p)
+}
+pub fn agents(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
+    use portstack::agents::command;
+    let p = vpanel(ui, 10.)?;
+    p.append(&label(ui, "Agent connections", TextStyle::LargeTitle)?);
+    let install = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_owned()))
+        .unwrap_or_else(|| jobs.view.stack.root.clone());
+    let executable = install.join("portstack.exe");
+    let details = ui.label(&format!(
+        "MCP over standard input and output\n\"{}\" mcp",
+        executable.display()
+    ))?;
+    details.set_wrap(true);
+    details.set_selectable(true);
+    p.append(&details);
+    let explain = ui.label("Register the server and its service and database skills with Codex. Other MCP clients can use the configuration below.")?;
+    explain.set_wrap(true);
+    p.append(&explain);
+    let actions = ui.flow()?;
+    actions.set_spacing(8., 8.);
+    for (title, progress, action) in [
+        (
+            "Check Codex registration",
+            "Checking Codex registration…",
+            "status",
+        ),
+        ("Test MCP connection", "Testing the MCP connection…", "test"),
+        (
+            "Register with Codex",
+            "Registering Portstack and skills with Codex…",
+            "register",
+        ),
+    ] {
+        let b = ui.button(title)?;
+        jobs.action(&b, progress, move |s| command(&s, action));
+        actions.append(&b);
+    }
+    p.append(&actions);
+    let config = ui.flow()?;
+    config.set_spacing(8., 8.);
+    for (name, action) in [
+        ("Copy JSON configuration", "json"),
+        ("Copy TOML configuration", "toml"),
+    ] {
+        let button = ui.button(name)?;
+        let clipboard = ui.clipboard();
+        let view = jobs.view.clone();
+        button.on_click(move || match command(&view.stack, action) {
+            Ok(snippet) => {
+                let v = view.clone();
+                clipboard.set_text(&snippet, move |result| {
+                    v.report(
+                        4,
+                        if result.is_ok() {
+                            "Configuration copied."
+                        } else {
+                            "Clipboard unavailable."
+                        },
+                    )
+                });
+            }
+            Err(e) => view.report(4, &format!("{e:#}")),
+        });
+        config.append(&button);
+    }
+    let skills = ui.button("Open bundled skills")?;
+    jobs.action(&skills, "Opening bundled skills…", |s| {
+        let path = command(&s, "skills")?;
+        tools::open_url(&path)?;
+        Ok(path)
+    });
+    config.append(&skills);
+    p.append(&config);
+    p.append(&ui.separator(Orientation::Horizontal)?);
+    p.append(&label(ui, "Folder permissions", TextStyle::Heading)?);
+    let scope = if install == jobs.view.stack.root {
+        install.display().to_string()
+    } else {
+        format!(
+            "the installation at {} and the workspace at {}",
+            install.display(),
+            jobs.view.stack.root.display()
+        )
+    };
+    let hint = ui.label(&format!("After extracting or moving Portstack, check access to {scope}. Restrict folder access saves current permissions and limits access to your Windows account, Administrators and SYSTEM. Restore reapplies the permissions saved for this location."))?;
+    hint.set_wrap(true);
+    p.append(&hint);
+    let permissions = ui.flow()?;
+    permissions.set_spacing(8., 8.);
+    for (title, action, progress) in [
+        (
+            "Check folder access",
+            "permissions",
+            "Checking folder permissions…",
+        ),
+        (
+            "Restrict folder access",
+            "protect",
+            "Saving and restricting folder permissions…",
+        ),
+        (
+            "Restore saved permissions",
+            "restore",
+            "Restoring folder permissions…",
+        ),
+    ] {
+        let b = ui.button(title)?;
+        jobs.action(&b, progress, move |s| command(&s, action));
+        permissions.append(&b);
+    }
+    p.append(&permissions);
     Ok(p)
 }
 pub fn terminal(ui: &Ui, j: &Jobs, selected: Rc<Cell<usize>>) -> naui::Result<Panel> {
@@ -296,7 +545,7 @@ pub fn terminal(ui: &Ui, j: &Jobs, selected: Rc<Cell<usize>>) -> naui::Result<Pa
     let send = ui.button("Run")?;
     let cancel = ui.button("Ctrl+C")?;
     let fresh = ui.button("New session")?;
-    let external = ui.button("Open full terminal")?;
+    let external = ui.button("Open interactive terminal")?;
     for b in [&send, &cancel, &fresh, &external] {
         bar.append(b)
     }

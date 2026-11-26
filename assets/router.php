@@ -13,8 +13,9 @@ if (str_starts_with($uri, '/__portstack/')) {
     require $_SERVER['SCRIPT_FILENAME'];
     return true;
 }
-if (!preg_match('~^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.localhost(?::[0-9]+)?$~D', $host, $matches)) { return false; }
-$www = realpath($_SERVER['DOCUMENT_ROOT']);
+if (!preg_match('~^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.localhost(?::[0-9]+)?$~D', $host, $matches)) { $reject(); }
+$www = realpath(dirname(__DIR__) . '/www');
+if (!$www) { $reject(); }
 $project = realpath($www . '/' . $matches[1]);
 if (!$project || strcasecmp(dirname($project), $www) !== 0) { $reject(); }
 $root = file_exists($project . '/public') ? realpath($project . '/public') : $project;

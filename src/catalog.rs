@@ -1,7 +1,9 @@
+use crate::operation;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
+use std::time::Duration;
 use std::{
     fs::File,
     io::{self, Cursor, Read},
@@ -69,7 +71,11 @@ fn curl() -> Command {
     c
 }
 fn get(url: &str) -> Result<Vec<u8>> {
-    let out = curl().args(["--max-time", "45", url]).output()?;
+    let out = operation::output(
+        curl().args(["--max-time", "45", url]),
+        Duration::from_secs(150),
+        16 << 20,
+    )?;
     ensure!(
         out.status.success(),
         "Fetching {url}: {}",
@@ -289,11 +295,14 @@ pub fn latest(id: &str) -> Result<Release> {
 }
 pub fn unpack(r: &Release, stage: &Path) -> Result<()> {
     let archive = stage.join("archive.zip");
-    let out = curl()
-        .args(["--max-time", "1800", "--output"])
-        .arg(&archive)
-        .arg(&r.url)
-        .output()?;
+    let out = operation::output(
+        curl()
+            .args(["--max-time", "1800", "--output"])
+            .arg(&archive)
+            .arg(&r.url),
+        Duration::from_secs(1800),
+        1 << 20,
+    )?;
     ensure!(
         out.status.success(),
         "Download failed for {}: {}",
@@ -303,11 +312,11 @@ pub fn unpack(r: &Release, stage: &Path) -> Result<()> {
     let mut f = File::open(&archive)?;
     let hash = if r.hash.len() == 64 {
         let mut h = Sha256::new();
-        io::copy(&mut f, &mut h)?;
+        copy_checked(&mut f, &mut h)?;
         format!("{:x}", h.finalize())
     } else {
         let mut h = Sha512::new();
-        io::copy(&mut f, &mut h)?;
+        copy_checked(&mut f, &mut h)?;
         format!("{:x}", h.finalize())
     };
     ensure!(
@@ -319,6 +328,7 @@ pub fn unpack(r: &Release, stage: &Path) -> Result<()> {
     std::fs::create_dir(&root)?;
     let mut zip = ZipArchive::new(File::open(&archive)?)?;
     for i in 0..zip.len() {
+        operation::check_cancelled()?;
         let mut e = zip.by_index(i)?;
         let name = e.enclosed_name().context("Unsafe archive path")?;
         let rel = if r.folder.is_empty() {
@@ -344,8 +354,19 @@ pub fn unpack(r: &Release, stage: &Path) -> Result<()> {
             std::fs::create_dir_all(target)?
         } else {
             std::fs::create_dir_all(target.parent().unwrap())?;
-            io::copy(&mut e, &mut File::create_new(target)?)?;
+            copy_checked(&mut e, &mut File::create_new(target)?)?;
         }
     }
     Ok(())
+}
+fn copy_checked(reader: &mut impl Read, writer: &mut impl io::Write) -> Result<()> {
+    let mut buffer = [0u8; 32768];
+    loop {
+        operation::check_cancelled()?;
+        let length = reader.read(&mut buffer)?;
+        if length == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buffer[..length])?;
+    }
 }

@@ -1,5 +1,7 @@
+pub mod agents;
 pub mod catalog;
 pub mod mcp;
+mod operation;
 pub mod service;
 pub mod sites;
 pub mod terminal;
@@ -81,14 +83,38 @@ impl Stack {
         Ok(Self { root })
     }
     pub fn lock(&self) -> Result<File> {
+        self.named_lock("manager", true)
+    }
+    pub(crate) fn package_lock(&self, id: &str) -> Result<File> {
+        validate(id)?;
+        self.named_lock(id, false)
+    }
+    fn named_lock(&self, name: &str, wait: bool) -> Result<File> {
         let f = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.root.join("run/manager.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&f)
-            .context("Another Portstack operation is in progress. Retry after it finishes")?;
+            .open(self.root.join("run").join(format!("{name}.lock")))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            operation::check_cancelled()?;
+            match fs2::FileExt::try_lock_exclusive(&f) {
+                Ok(()) => break,
+                Err(e)
+                    if wait
+                        && e.raw_os_error() == Some(33)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Cannot lock {name}. Retry after its current operation finishes")
+                    });
+                }
+            }
+        }
         Ok(f)
     }
     fn statefile(&self) -> PathBuf {
@@ -142,12 +168,11 @@ impl Stack {
         )
     }
     pub fn install(&self, id: &str, update: bool) -> Result<String> {
-        let _guard = self.lock()?;
-        self.install_locked(id, update)
+        self.install_package(id, update, false)
     }
-    fn install_locked(&self, id: &str, update: bool) -> Result<String> {
-        validate(id)?;
-        let mut s = self.state()?;
+    fn install_package(&self, id: &str, update: bool, automatic: bool) -> Result<String> {
+        let _guard = self.package_lock(id)?;
+        let s = self.state()?;
         let old = s.active.get(id);
         if update && old.is_none() {
             bail!("Install {id} before updating")
@@ -195,9 +220,24 @@ impl Stack {
                 dest.display()
             )
         }
-        s.active.insert(id.into(), r.version.clone());
-        self.save(&s)?;
+        operation::check_cancelled()?;
+        if !self.activate(id, &r.version, automatic)? {
+            return Ok(format!(
+                "Automatic updates were turned off. Kept the active {id} version."
+            ));
+        }
         Ok(format!("Activated {id} {}", r.version))
+    }
+    fn activate(&self, id: &str, version: &str, automatic: bool) -> Result<bool> {
+        // The caller owns this package's lock. Merge with concurrent package activations.
+        let _guard = self.lock()?;
+        let mut latest = self.state()?;
+        if automatic && !latest.automatic {
+            return Ok(false);
+        }
+        latest.active.insert(id.to_owned(), version.to_owned());
+        self.save(&latest)?;
+        Ok(true)
     }
     pub fn automatic(&self, on: bool) -> Result<()> {
         let _g = self.lock()?;
@@ -211,17 +251,45 @@ impl Stack {
         }
         let mut msgs = Vec::new();
         for id in self.state()?.active.keys() {
-            let _g = self.lock()?;
             if !self.state()?.automatic {
                 break;
             }
             msgs.push(if self.live(id)?.is_some() {
                 format!("{id} is running; update deferred")
             } else {
-                self.install_locked(id, true)
+                self.install_package(id, true, true)
                     .unwrap_or_else(|e| format!("{id}: {e:#}"))
             });
         }
         Ok(msgs)
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    #[test]
+    fn unrelated_operations_can_finish_during_a_package_install() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let stack = Stack {
+            root: folder.path().to_owned(),
+        };
+        for name in ["config", "run"] {
+            fs::create_dir(stack.root.join(name))?;
+        }
+        let _download = stack.package_lock("node")?;
+        assert!(stack.package_lock("node").is_err());
+        assert_eq!(stack.stop("nginx")?, "nginx is stopped");
+        std::thread::scope(|scope| -> Result<()> {
+            let a = scope.spawn(|| stack.activate("node", "24.0.0", false));
+            let b = scope.spawn(|| stack.activate("php", "8.4.0", false));
+            a.join().unwrap()?;
+            b.join().unwrap()?;
+            Ok(())
+        })?;
+        assert_eq!(stack.state()?.active.len(), 2);
+        assert!(!stack.activate("node", "26.0.0", true)?);
+        assert_eq!(stack.state()?.active["node"], "24.0.0");
+        Ok(())
     }
 }

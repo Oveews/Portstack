@@ -78,7 +78,10 @@ fn cmd(p: impl AsRef<Path>) -> Command {
     c
 }
 fn run(c: &mut Command) -> Result<String> {
-    let out = c.output()?;
+    run_with_timeout(c, Duration::from_secs(300))
+}
+fn run_with_timeout(c: &mut Command, timeout: Duration) -> Result<String> {
+    let out = crate::operation::output(c, timeout, 8 << 20)?;
     ensure!(
         out.status.success(),
         "{} ({}): {} {}",
@@ -302,7 +305,7 @@ impl Stack {
                 c.arg("-S")
                     .arg(format!("127.0.0.1:{port}"))
                     .arg("-t")
-                    .arg(self.root.join("www"))
+                    .arg(self.empty_web_root()?)
                     .arg(self.php_router()?);
             }
             "apache" | "nginx" => {
@@ -325,12 +328,15 @@ impl Stack {
     }
     pub fn restart(&self, id: &str) -> Result<String> {
         ensure!(port(id).is_some(), "Select a managed service");
-        let _g = self.lock()?;
+        let _g = self.package_lock(id)?;
         self.stop_locked(id)?;
         self.start_locked(id)
     }
     pub fn group(&self, action: &str) -> Result<String> {
-        let _g = self.lock()?;
+        ensure!(
+            matches!(action, "start" | "stop" | "restart"),
+            "Unknown service action"
+        );
         let state = self.state()?;
         let mut ids = vec!["mariadb", "mysql", "postgres", "php", "nginx", "apache"];
         if action == "stop" {
@@ -342,19 +348,22 @@ impl Stack {
             if !state.active.contains_key(id) {
                 continue;
             }
-            let result = match action {
-                "start" => self.start_locked(id),
-                "stop" => self.stop_locked(id),
-                "restart" => {
-                    if self.live(id)?.is_none() {
-                        continue;
-                    }
-                    self.stop_locked(id).and_then(|_| self.start_locked(id))
+            let result = (|| -> Result<Option<String>> {
+                let _guard = self.package_lock(id)?;
+                if action == "restart" && self.live(id)?.is_none() {
+                    return Ok(None);
                 }
-                _ => bail!("Unknown service action"),
-            };
+                if action == "stop" {
+                    return Ok(Some(self.stop_locked(id)?));
+                }
+                if action == "restart" {
+                    self.stop_locked(id)?;
+                }
+                Ok(Some(self.start_locked(id)?))
+            })();
             match result {
-                Ok(msg) => messages.push(msg),
+                Ok(Some(msg)) => messages.push(msg),
+                Ok(None) => continue,
                 Err(e) => {
                     errors = true;
                     messages.push(format!("{id}: {e:#}"));
@@ -369,7 +378,7 @@ impl Stack {
         Ok(text)
     }
     pub fn start(&self, id: &str) -> Result<String> {
-        let _g = self.lock()?;
+        let _g = self.package_lock(id)?;
         self.start_locked(id)
     }
     fn start_locked(&self, id: &str) -> Result<String> {
@@ -384,12 +393,13 @@ impl Stack {
         if is_db(id) {
             self.prepare_db(id, &base)?;
         }
+        crate::operation::check_cancelled()?;
         if id == "postgres" {
             let log = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.root.join("logs/postgres-control.log"))?;
-            let status = cmd(base.join("bin/pg_ctl.exe"))
+            let launcher = cmd(base.join("bin/pg_ctl.exe"))
                 .stdout(log.try_clone()?)
                 .stderr(log)
                 .arg("-D")
@@ -404,7 +414,12 @@ impl Stack {
                     &format!("-h 127.0.0.1 -p {port}"),
                     "start",
                 ])
-                .status()?;
+                .spawn()?;
+            // pg_ctl launches the durable server. Let startup and ownership recording
+            // finish before observing a cancellation so the server remains manageable.
+            let status = crate::operation::with_cancel(None, || {
+                crate::operation::wait_or_terminate(launcher, Duration::from_secs(75), &[], 0)
+            })?;
             ensure!(
                 status.success(),
                 "PostgreSQL startup failed. See logs/postgres-control.log and {}",
@@ -439,13 +454,17 @@ impl Stack {
         )?;
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
+            crate::operation::check_cancelled()?;
             ensure!(
                 self.live(id)?.is_some(),
                 "{id} exited. See {}",
                 self.log(id).display()
             );
             if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
-                if !is_db(id) || self.query(id, "SELECT 1").is_ok() {
+                let budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(3));
+                if !is_db(id) || self.query_timeout(id, "SELECT 1", budget).is_ok() {
                     if id == "mysql" && self.data(id).join(".first-start.sql").exists() {
                         fs::remove_file(self.data(id).join(".first-start.sql"))?;
                     }
@@ -460,7 +479,7 @@ impl Stack {
         )
     }
     pub fn stop(&self, id: &str) -> Result<String> {
-        let _g = self.lock()?;
+        let _g = self.package_lock(id)?;
         self.stop_locked(id)
     }
     fn stop_locked(&self, id: &str) -> Result<String> {
@@ -552,17 +571,20 @@ impl Stack {
         }
     }
     fn query(&self, id: &str, sql: &str) -> Result<String> {
+        self.query_timeout(id, sql, Duration::from_secs(60))
+    }
+    fn query_timeout(&self, id: &str, sql: &str, timeout: Duration) -> Result<String> {
         let mut c = self.db_cmd(id, false)?;
         if id == "postgres" {
             c.args(["-At", "-c", sql]);
         } else {
             c.args(["--batch", "--skip-column-names", "-e", sql]);
         }
-        run(&mut c)
+        run_with_timeout(&mut c, timeout)
     }
     pub fn db(&self, action: &str, id: &str, name: Option<&str>) -> Result<String> {
         ensure!(is_db(id), "Choose postgres, mariadb or mysql");
-        let _g = self.lock()?;
+        let _g = self.package_lock(id)?;
         ensure!(self.live(id)?.is_some(), "Start {id} first");
         if action == "list" {
             return self.query(
@@ -613,13 +635,7 @@ impl Stack {
                 "--databases",
             ]);
         }
-        c.arg(n).stdout(out.reopen()?).stderr(Stdio::piped());
-        let result = c.spawn()?.wait_with_output()?;
-        ensure!(
-            result.status.success(),
-            "Backup failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        crate::operation::write_backup(c.arg(n), out.reopen()?)?;
         out.as_file().sync_all()?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?

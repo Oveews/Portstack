@@ -10,7 +10,22 @@ use portstack::{
     catalog::{IDS, port},
     service::is_db,
 };
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+const WORKSPACE: [&str; 5] = [
+    "Services",
+    "Project sites",
+    "Terminal",
+    "Environment",
+    "Agent connections",
+];
+const PACKAGES: usize = WORKSPACE.len();
+type Refresh = Rc<dyn Fn()>;
+
 const NAMES: [&str; 8] = [
     "Node.js LTS",
     "Python",
@@ -48,32 +63,115 @@ struct View {
     db_actions: Vec<Button>,
     output: TextArea,
     name: TextInput,
+    page: Rc<Cell<usize>>,
+    hooks: Rc<RefCell<Vec<(usize, Refresh)>>>,
+    busy_buttons: Rc<RefCell<Vec<Button>>>,
+    banner: Label,
+    recent: Rc<RefCell<VecDeque<(usize, String, String)>>>,
+    history: TextArea,
+    active_job: Rc<RefCell<Option<(usize, String)>>>,
+    generation: Rc<Cell<u64>>,
+    last_package: Rc<RefCell<Option<(usize, Option<String>, bool, bool)>>>,
 }
 impl View {
     fn id(&self) -> &'static str {
         IDS[self.selected.get()]
     }
-    fn refresh(&self) {
+    fn bind_refresh(&self, page: usize, callback: impl Fn() + 'static) {
+        self.hooks.borrow_mut().push((page, Rc::new(callback)));
+    }
+    fn gate(&self, button: &Button) {
+        self.busy_buttons.borrow_mut().push(button.clone());
+    }
+    fn refresh_page(&self) {
+        let page = self.page.get();
+        if page >= PACKAGES {
+            self.refresh_package();
+        }
+        for (index, callback) in self.hooks.borrow().iter() {
+            if *index == page {
+                callback();
+            }
+        }
+    }
+    fn set_busy(&self, busy: bool) {
+        self.busy.set(busy);
+        self.generation.set(self.generation.get().wrapping_add(1));
+        for button in self.busy_buttons.borrow().iter() {
+            button.set_enabled(!busy);
+        }
+        self.refresh_page();
+    }
+    fn report(&self, page: usize, message: &str) {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let name = if page < PACKAGES {
+            WORKSPACE[page]
+        } else {
+            NAMES[page - PACKAGES]
+        };
+        let heading = format!(
+            "{:02}:{:02}:{:02} UTC · {name}",
+            seconds / 3600 % 24,
+            seconds / 60 % 60,
+            seconds % 60
+        );
+        let mut recent = self.recent.borrow_mut();
+        recent.push_front((page, heading, message.chars().take(16000).collect()));
+        recent.truncate(16);
+        let text = recent
+            .iter()
+            .map(|(_, title, text)| format!("{title}\n{text}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.history.set_text(&text);
+        drop(recent);
+        self.show_result();
+    }
+    fn show_result(&self) {
+        let recent = self.recent.borrow();
+        let message = recent.iter().find(|(p, _, _)| *p == self.page.get());
+        self.output.set_visible(message.is_some());
+        if let Some((_, _, message)) = message {
+            self.output.set_text(message);
+        }
+    }
+    fn refresh_package(&self) {
         let i = self.selected.get();
         let id = IDS[i];
-        self.title.set_text(NAMES[i]);
-        self.category.set_text(DETAIL[i]);
         let state = match self.stack.state() {
             Ok(s) => s,
             Err(e) => {
+                self.output.set_visible(true);
                 self.output.set_text(&format!("{e:#}"));
-                return;
-            }
-        };
-        let live = match self.stack.live(id) {
-            Ok(r) => r.is_some(),
-            Err(e) => {
-                self.output.set_text(&format!("{e:#}"));
+                self.last_package.borrow_mut().take();
                 return;
             }
         };
         let version = state.active.get(id);
+        let live = match if version.is_some() && port(id).is_some() {
+            self.stack.live(id)
+        } else {
+            Ok(None)
+        } {
+            Ok(r) => r.is_some(),
+            Err(e) => {
+                self.output.set_visible(true);
+                self.output.set_text(&format!("{e:#}"));
+                self.last_package.borrow_mut().take();
+                return;
+            }
+        };
         let free = !self.busy.get();
+        let snapshot = (i, version.cloned(), live, free);
+        if self.last_package.borrow().as_ref() == Some(&snapshot) {
+            return;
+        }
+        *self.last_package.borrow_mut() = Some(snapshot);
+        self.title.set_text(NAMES[i]);
+        self.category.set_text(DETAIL[i]);
         self.status.set_text(&match version {
             None => "Available to install".into(),
             Some(v) => format!(
@@ -125,11 +223,14 @@ impl View {
         message: &str,
         job: impl FnOnce(Stack) -> anyhow::Result<String> + Send + 'static,
     ) {
-        if self.busy.replace(true) {
+        if self.busy.get() {
             return;
         }
-        self.output.set_text(message);
-        self.refresh();
+        self.banner.set_text(message);
+        self.banner.set_visible(true);
+        *self.active_job.borrow_mut() =
+            Some((self.page.get(), message.trim_end_matches('…').to_owned()));
+        self.set_busy(true);
         let stack = self.stack.clone();
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -171,32 +272,28 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     location.set_wrap(true);
     banner.append(&location);
     root.attach(&banner, CellAt::new(0, 0));
-    let controls = row(ui)?;
-    let term = ui.button("Full terminal")?;
-    let home = ui.button("Services")?;
-    controls.append(&home);
+    let progress = ui.label("")?;
+    progress.set_wrap(true);
+    progress.set_accessible_label(Some("Current operation"));
+    progress.set_visible(false);
+    root.attach(&progress, CellAt::new(1, 0));
     let auto = ui.checkbox("Auto-update installed packages")?;
     auto.set_checked(stack.state().map(|s| s.automatic).unwrap_or(false));
-    auto.set_tooltip(Some(
-        "On launch and every hour while Portstack is open. Running services are skipped.",
-    ));
-    controls.append(&term);
-
-    root.attach(&controls, CellAt::new(1, 0));
     let nav = vpanel(ui, 8.)?;
-    nav.append(&label(ui, "Workspace", TextStyle::Heading)?);
     let list: List = ui.list()?;
-    list.set_items(
-        &["Services", "Project sites", "Terminal", "Environment"]
-            .into_iter()
-            .chain(NAMES)
-            .map(ListItem::new)
-            .collect::<Vec<_>>(),
-    );
+    let packages: List = ui.list()?;
+    for (title, names, target) in [
+        ("Workspace", WORKSPACE.as_slice(), &list),
+        ("Packages", NAMES.as_slice(), &packages),
+    ] {
+        nav.append(&label(ui, title, TextStyle::Heading)?);
+        target.set_items(&names.iter().map(|n| ListItem::new(*n)).collect::<Vec<_>>());
+        target.set_accessible_label(Some(title));
+        nav.append(target);
+    }
     list.set_selected(0);
-    list.set_accessible_label(Some("Workspace navigation"));
-    nav.append(&list);
     let sidebar = ui.scroll()?;
+    sidebar.set_sizing(Sizing::fill());
     sidebar.set_child(&nav);
     root.attach(&sidebar, CellAt::new(0, 1));
     let right = vpanel(ui, 13.)?;
@@ -243,22 +340,35 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     db.append(&db_row);
     right.append(&db);
     let shell = vpanel(ui, 12.)?;
-    let activity = vpanel(ui, 6.)?;
-    activity.append(&ui.separator(Orientation::Horizontal)?);
-    activity.append(&label(ui, "Activity", TextStyle::Heading)?);
     let output = ui.text_area("")?;
-    output.set_placeholder("Package actions and service output appear here.");
     output.set_read_only(true);
-    output.set_accessible_label(Some("Activity"));
-    output.set_sizing(Sizing::new().min_height(112.).max_height(230.));
-    activity.append(&output);
+    output.set_accessible_label(Some("Action result"));
+    output.set_sizing(Sizing::fill_width().min_height(64.).max_height(165.));
+    output.set_visible(false);
+    let activity = ui.expander("Recent activity")?;
+    let history = ui.text_area("")?;
+    history.set_read_only(true);
+    history.set_placeholder("Completed actions appear here.");
+    history.set_accessible_label(Some("Recent activity history"));
+    history.set_sizing(Sizing::fill_width().min_height(112.).max_height(230.));
+    activity.set_child(&history);
     let scroll = ui.scroll()?;
+    scroll.set_sizing(Sizing::fill());
     scroll.set_child(&shell);
     root.attach(&scroll, CellAt::new(1, 1));
     let v = View {
         stack,
         selected: Rc::new(Cell::new(0)),
         busy: Rc::new(Cell::new(false)),
+        page: Rc::new(Cell::new(0)),
+        active_job: Default::default(),
+        generation: Default::default(),
+        last_package: Default::default(),
+        hooks: Default::default(),
+        busy_buttons: Default::default(),
+        recent: Default::default(),
+        banner: progress,
+        history,
         title,
         category,
         status,
@@ -275,25 +385,28 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     let tx = ui.tasks().channel({
         let v = v.clone();
         move |msg: String| {
-            v.busy.set(false);
-            v.output.set_text(&msg);
-            v.refresh()
+            if let Some((page, title)) = v.active_job.borrow_mut().take() {
+                v.report(page, &format!("{title}\n{msg}"));
+            }
+            v.banner.set_visible(false);
+            v.set_busy(false);
         }
     });
-    let selected = Rc::new(Cell::new(0usize));
     let jobs = workspace::Jobs {
         view: v.clone(),
         tx: tx.clone(),
     };
     let dashboard = workspace::dashboard(ui, &jobs)?;
     let sites = workspace::sites(ui, &jobs)?;
-    let terminal = workspace::terminal(ui, &jobs, selected.clone())?;
+    let terminal = workspace::terminal(ui, &jobs, v.page.clone())?;
     let environment = workspace::environment(ui, &jobs, &auto)?;
-    let pages = vec![dashboard, sites, terminal, environment, right];
+    let agents = workspace::agents(ui, &jobs)?;
+    let pages = vec![dashboard, sites, terminal, environment, agents, right];
     for (i, p) in pages.iter().enumerate() {
         p.set_visible(i == 0);
         shell.append(p)
     }
+    shell.append(&v.output);
     shell.append(&activity);
     let tools = row(ui)?;
     let open = ui.button("Open Adminer")?;
@@ -311,34 +424,33 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
             move || v.id()
         }),
     );
-    list.on_select({
+    let switch = Rc::new({
         let v = v.clone();
-        let selected = selected.clone();
-        move |sel| {
+        move |index: usize| {
+            v.page.set(index);
+            if index >= PACKAGES {
+                v.selected.set(index - PACKAGES);
+            }
+            for (i, panel) in pages.iter().enumerate() {
+                panel.set_visible(i == index.min(PACKAGES));
+            }
+            scroll.scroll_to(0., 0.);
+            v.show_result();
+            v.refresh_page();
+        }
+    });
+    for (source, other, offset) in [
+        (&list, packages.clone(), 0),
+        (&packages, list.clone(), PACKAGES),
+    ] {
+        let switch = switch.clone();
+        source.on_select(move |sel| {
             if let Some(&i) = sel.first() {
-                selected.set(i);
-                for (j, p) in pages.iter().enumerate() {
-                    p.set_visible(j == i.min(4))
-                }
-                if i >= 4 {
-                    v.selected.set(i - 4);
-                    v.refresh()
-                }
+                other.clear_selection();
+                switch(i + offset);
             }
-        }
-    });
-    home.on_click({
-        let list = list.clone();
-        move || list.select(0)
-    });
-    term.on_click({
-        let v = v.clone();
-        move || {
-            if let Err(e) = v.stack.shell(true) {
-                v.output.set_text(&format!("{e:#}"))
-            }
-        }
-    });
+        });
+    }
     v.install.on_click({
         let v = v.clone();
         let tx = tx.clone();
@@ -381,7 +493,8 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     v.logs.on_click({
         let v = v.clone();
         move || {
-            v.output.set_text(
+            v.report(
+                v.page.get(),
                 &v.stack
                     .log_tail(v.id())
                     .unwrap_or_else(|e| format!("{e:#}")),
@@ -405,7 +518,7 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
         let auto = auto.clone();
         move |on| {
             if let Err(e) = v.stack.automatic(on) {
-                v.output.set_text(&format!("{e:#}"));
+                v.report(v.page.get(), &format!("{e:#}"));
                 auto.set_checked(v.stack.state().is_ok_and(|s| s.automatic));
                 return;
             }
@@ -441,9 +554,9 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     ui.tasks().every(Duration::from_secs(3600), maintain);
     ui.tasks().every(Duration::from_secs(3), {
         let v = v.clone();
-        move || v.refresh()
+        move || v.refresh_page()
     });
-    v.refresh();
+    v.refresh_page();
     win.set_child(&root);
     win.show();
     Ok(())

@@ -4,7 +4,7 @@ A portable Windows x64 development stack with a native WinUI 3 control panel, a 
 
 ## Get started
 
-Download the Windows x64 ZIP from [Releases](https://github.com/Oveews/Portstack/releases). Extract the whole folder to a short, writable path on a local drive, such as `G:\Portstack`. Open **PortstackDesktop.exe**. The **Services** dashboard shows each server’s state, port and Start, Stop and Restart buttons. **Start all** starts installed services, **Stop all** stops managed services, and **Restart running** restarts only those already running. Select a package in the sidebar to install it or check its release.
+Download the Windows x64 ZIP from [Releases](https://github.com/Oveews/Portstack/releases). Extract the whole folder to a short, writable path on a local drive, such as `G:\Portstack`. Open **PortstackDesktop.exe**. The **Services** dashboard shows each server’s state, port and Start, Stop and Restart buttons. **Start all** starts installed services, **Stop all** stops managed services, and **Restart running** restarts only those already running. Choose **Install** on a service row to add a missing server. The **Packages** group also includes Node and Python. Each page keeps its recent activity.
 
 From PowerShell in the extracted directory:
 
@@ -14,7 +14,7 @@ From PowerShell in the extracted directory:
 .\portstack.exe shell
 ```
 
-Place site files in `www`. Start PHP to serve them directly, or start PHP together with nginx or Apache to serve PHP requests through that server. PHP uses its development server on loopback. Apache and nginx can also serve static files independently.
+Place each project in its own folder under `www`. Start PHP to serve them directly, or start PHP together with nginx or Apache to serve PHP requests through that server. PHP uses its development server on loopback. Apache and nginx can also serve static files independently.
 
 | Package ID | Feed | Local endpoint |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ Downloads require HTTPS. Portstack reads metadata from the feeds and verifies ar
 
 ## Terminal and PATH
 
-**Terminal** in the sidebar opens a persistent Windows pseudoconsole (ConPTY) inside the app. Commands share a working directory and environment. Enter sends a line, **Ctrl+C** interrupts a foreground command, and **New session** becomes available after exit. The compact view shows the current 32-row screen. **Full terminal** opens Windows Terminal when installed, with a separate command prompt as fallback. Use it for full-screen editors, interactive prompts requiring individual keys, or longer scrollback. Node.js includes both npm and npx.
+**Terminal** in the sidebar opens a persistent Windows pseudoconsole (ConPTY) inside the app. Commands share a working directory and environment. Enter sends a line, **Ctrl+C** interrupts a foreground command, and **New session** becomes available after exit. The compact view shows the current 32-row screen. **Open interactive terminal** opens Windows Terminal when installed, with a separate command prompt as fallback. Use it for full-screen editors, interactive prompts requiring individual keys, or longer scrollback. Node.js includes both npm and npx.
 
 **Environment → Add to user PATH** adds one stable `commands` directory to the current Windows account. Forwarders resolve the active versions when invoked. The CLI equivalents are `portstack path add`, `portstack path status` and `portstack path remove`. Reopen terminals after a change. Windows can still resolve an earlier system-wide tool first. The workspace shells give the portable tools priority. Remove the PATH entry before moving the drive, then add it from the new location.
 
@@ -39,15 +39,21 @@ Downloads require HTTPS. Portstack reads metadata from the feeds and verifies ar
 
 Place a folder such as `shop` in `www` and choose **Project sites → Apply folder changes**, or use **Add project** to create and apply it. Names use letters, digits and hyphens. The project gets `shop.localhost`. Browsers resolve this special-use suffix to loopback without administrator access or a hosts-file edit. The web server uses `www/shop/public` when present, otherwise `www/shop`.
 
-Open `http://shop.localhost:8080` with nginx or `http://shop.localhost:8081` with Apache. Start PHP for PHP scripts and front-controller routes. The PHP development server also serves project hosts directly on port 8000. Apply folder changes after adding, renaming or moving a folder externally. It restarts only the running web servers. The CLI supports `site add NAME`, `site list` and `site apply`.
+Open `http://shop.localhost:8080` with nginx or `http://shop.localhost:8081` with Apache. Start PHP for PHP scripts and front-controller routes. The PHP development server also serves project hosts directly on port 8000. Unknown and bare default hosts return HTTP 404. Each project is served from its assigned document root. Apply folder changes after adding, renaming or moving a folder externally. It restarts only the running web servers. The CLI supports `site add NAME`, `site list` and `site apply`.
 
 ## Updates and portability
 
-**Check release** compares one installed package with its feed. **Update package** stages and verifies a new version before switching the active version file. Previous binary directories remain available. Services that are running must be stopped for a binary update. **Auto-update installed packages** applies on enable, on desktop launch and hourly while the desktop is open. It skips running services. The preference starts off. For a one-shot terminal run use `portstack auto on` followed by `portstack maintain`.
+**Check release** compares one installed package with its feed. **Update package** stages and verifies a new version before switching the active version file. Transfers and database backups take a per-package lock, so other services remain controllable. Previous binary directories remain available. Services that are running must be stopped for a binary update. **Auto-update installed packages** applies on enable, on desktop launch and hourly while the desktop is open. It skips running services. The preference starts off. For a one-shot terminal run use `portstack auto on` followed by `portstack maintain`.
 
 Program files live in `packages\PACKAGE\VERSION`. Configuration, data, logs, sites, temporary server configuration and backups live beside the executables. Stop services, exit terminals and close the desktop before moving the whole folder. New launches regenerate service paths. To select a separate portable workspace, set `PORTSTACK_ROOT` to an absolute directory before launching the GUI, CLI or MCP server. External PATH integration is opt-in. Portstack does not register Windows services. Programs that you run or install inside a runtime can maintain their own external settings, virtual environments or absolute paths.
 
 The first database start initializes `data\ENGINE`. Credentials are stored under `config` and travel with the cluster. Use a private writable folder and protect the drive as you would a local database. PostgreSQL major changes and MySQL/MariaDB major or minor line changes with existing data require an explicit migration. A logical dump can be restored into a fresh portable root using the appropriate vendor client. Stop and back up a database before an upgrade you need to be able to reverse.
+
+### Windows folder access
+
+From **Agent connections**, choose **Check folder access** after extracting or moving Portstack. The check reads the Windows access rules on the executable, runtimes, credentials, backups and other files in the installation and selected workspace. **Restrict folder access** saves the current rules, then gives your account, Administrators and SYSTEM access to both directory trees. Use dedicated Portstack directories. NTFS and ReFS support these rules. Linked items and folders owned by another user require a separate ownership review.
+
+**Restore saved permissions** restores surviving items from the snapshot for that path and Windows account. Snapshots stay on the PC under `%LOCALAPPDATA%\Portstack\Permissions`. The CLI equivalents are `portstack agents permissions`, `protect` and `restore` using the same `agents` prefix.
 
 ## Database tools
 
@@ -69,7 +75,15 @@ Backups are SQL files under `backups`. Failed dumps do not appear as completed b
 
 ## Agents
 
-Point a stdio MCP client at the absolute path to `portstack.exe` with the single argument `mcp`. For clients using JSON configuration:
+Open **Agent connections → Register with Codex** to test the server, register this executable and workspace, and install the service and database skills. **Check Codex registration** verifies the configured location and installed skills. **Test MCP connection** starts a local stdio session, lists its tools, and reads the stack status. After moving the installation, register again from the new location. These actions also work from the terminal:
+
+```powershell
+.\portstack.exe agents test
+.\portstack.exe agents register
+.\portstack.exe agents status
+```
+
+For another client, use **Copy JSON configuration** or **Copy TOML configuration** on the same page. Both include the selected workspace. Point a stdio MCP client at the absolute path to `portstack.exe` with the single argument `mcp`. For clients using JSON configuration:
 
 ```json
 {
@@ -88,9 +102,10 @@ For Codex, the equivalent TOML entry is:
 [mcp_servers.portstack]
 command = 'G:\Portstack\portstack.exe'
 args = ["mcp"]
+tool_timeout_sec = 3600
 ```
 
-Update the client path if the drive letter changes. The server exposes status, update checks, verified installs and updates, start/stop/restart, project host discovery, log tail, and database list/create/backup. It communicates over standard input and output. The two bundled skill folders under `skills` can be copied into an agent's skill directory or a project's `.agents/skills`.
+Update the client path if the drive letter changes. The server exposes status, update checks, verified installs and updates, start/stop/restart, project host discovery, log tail, and database list/create/backup. It communicates over standard input and output, accepts frames up to 64 KiB, and can run four tool calls concurrently. A client can ping or cancel during a download or backup. Portstack discards incomplete output and keeps ownership of any service already launched. The two bundled skill folders under `skills` can be copied into an agent's skill directory or a project's `.agents/skills`.
 
 ## Build from source
 
