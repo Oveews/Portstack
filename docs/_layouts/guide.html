@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ page.title | escape }} · Portstack docs</title>
+  <meta name="description" content="{{ page.summary | default: site.description | escape }}">
+  <link rel="stylesheet" href="{{ '/assets/guide.css' | relative_url }}">
+</head>
+<body>
+  <a class="skip" href="#guide">Skip to guide</a>
+  <header><div class="bar"><a class="brand" href="{{ '/' | relative_url }}">Portstack <span>Docs</span></a><a href="https://github.com/Oveews/Portstack">GitHub</a></div></header>
+  <div class="shell">
+    <nav aria-label="Guides">{% for guide in site.data.guides %}
+      <a href="{{ guide.path | relative_url }}"{% if page.url == guide.path or page.url == '/' and guide.path == '/index.html' %} aria-current="page"{% endif %}>{{ guide.title | escape }}</a>
+    {% endfor %}</nav>
+    <main id="guide">{{ content }}</main>
+  </div>
+</body>
+</html>

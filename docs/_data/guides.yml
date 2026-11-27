@@ -1,0 +1,14 @@
+- title: Start here
+  path: /index.html
+- title: Install and run a site
+  path: /getting-started.html
+- title: Projects and version pins
+  path: /projects.html
+- title: Databases and backups
+  path: /databases.html
+- title: Connect an agent
+  path: /agents.html
+- title: Updates and moving drives
+  path: /portable.html
+- title: CLI and troubleshooting
+  path: /reference.html

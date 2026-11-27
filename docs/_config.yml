@@ -1,0 +1,11 @@
+title: Portstack
+description: Guides for the portable Windows development stack.
+baseurl: /Portstack
+url: https://oveews.github.io
+plugins:
+  - jekyll-relative-links
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: guide

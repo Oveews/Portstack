@@ -1,5 +1,9 @@
 # Portstack
 
+I built Portstack for my own Windows development setup. It’s a small personal project. If someone else finds it useful too, great.
+
+[Read the handbook](https://oveews.github.io/Portstack/) or [download the Windows x64 release](https://github.com/Oveews/Portstack/releases/latest).
+
 A portable Windows x64 development stack with a native WinUI 3 control panel, a Rust CLI and a stdio MCP server. Both Portstack executables are compiled from Rust. The desktop uses naui's WinUI 3 backend and ships with its Windows App SDK runtime.
 
 ## Get started
@@ -78,6 +82,8 @@ The same page checks for Portstack releases, shows their notes, stages a signed 
 
 ## Terminal and PATH
 
+For a full terminal that travels with the drive, install **Windows Terminal** from **Updates and tools** or run `portstack terminal install`. `portstack terminal open` opens it in the workspace. `portstack project terminal NAME` opens the same host in a checkout with its pinned tools. Both launchers prefer the managed portable copy, then the PC’s Windows Terminal, then Command Prompt. Use `portstack terminal check` and `portstack terminal update` to check and update the portable copy while keeping its settings.
+
 **Terminal** in the sidebar opens a persistent Windows pseudoconsole (ConPTY) inside the app. Commands share a working directory and environment. Enter sends a line, **Ctrl+C** interrupts a foreground command, and **New session** becomes available after exit. The compact view shows the current 32-row screen. **Open interactive terminal** opens Windows Terminal when installed, with a separate command prompt as fallback. Use it for full-screen editors, interactive prompts requiring individual keys, or longer scrollback. Node.js includes both npm and npx.
 
 **Environment → Add to user PATH** adds one stable `commands` directory to the current Windows account. Forwarders resolve the active versions when invoked. The CLI equivalents are `portstack path add`, `portstack path status` and `portstack path remove`. Reopen terminals after a change. Windows can still resolve an earlier system-wide tool first. The workspace shells give the portable tools priority. Remove the PATH entry before moving the drive, then add it from the new location.
@@ -103,6 +109,8 @@ From **Agent connections**, choose **Check folder access** after extracting or m
 **Restore saved permissions** restores surviving items from the snapshot for that path and Windows account. Snapshots stay on the PC under `%LOCALAPPDATA%\Portstack\Permissions`. The CLI equivalents are `portstack agents permissions`, `protect` and `restore` using the same `agents` prefix.
 
 ## Database tools
+
+For a desktop SQL editor, choose the engine under **Services → Database manager** and select **Install and open HeidiSQL** on first use. The portable client connects to the selected engine on its configured loopback port. Use **Copy password** for login. The CLI equivalents are `portstack heidi install` and `portstack db heidi ENGINE`. To check for or install a newer version, use `portstack heidi check` or `portstack heidi update`. [Database and backup guide](https://oveews.github.io/Portstack/databases.html)
 
 On **Services → Database manager**, choose an engine and click **Open Adminer**. This starts the selected engine and PHP, then opens the bundled Adminer 6.3.1 in your default browser with the loopback server, port and username preselected. Use **Copy password** and paste it into Adminer’s login form. Browse tables, edit rows, run SQL or export data there. Adminer runs directly on the local PHP listener. The web-server proxies exclude its route. Credentials stay out of the launch URL and the CLI output. The launcher is also available as `portstack db manage ENGINE`.
 
