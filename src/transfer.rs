@@ -118,12 +118,14 @@ impl Stack {
         };
         Ok(
             json!({"workspace":self.root,"application":app,"services":services,
-            "terminal_pids":self.active_terminal_pids()?,"projects":projects::running(self)?,
+            "terminal_pids":self.active_terminal_pids()?,"heidisql":crate::heidi::active_engines(self)?,"projects":projects::running(self)?,
             "prepared_move":record,"previous_path":previous_path,"current_path":tools::path_at(&app,"status")?,
             "codex_registration":registration}),
         )
     }
     pub fn prepare_move(&self) -> Result<String> {
+        let _heidi = self.named_lock("heidisql", false)?;
+        let _terminal = self.named_lock("windows-terminal", false)?;
         // Keep downloads, backups and service transitions from changing the
         // workspace during the final readiness check and move-record write.
         let _packages = catalog::IDS
@@ -140,6 +142,9 @@ impl Stack {
             .collect();
         for pid in data["terminal_pids"].as_array().unwrap() {
             blockers.push(format!("terminal PID {pid}"));
+        }
+        for engine in data["heidisql"].as_array().unwrap() {
+            blockers.push(format!("HeidiSQL for {engine}"));
         }
         if data["projects"].as_array().is_none_or(|p| !p.is_empty()) {
             blockers.push(format!("running project processes: {}", data["projects"]));

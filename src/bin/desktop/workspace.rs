@@ -20,27 +20,33 @@ impl Jobs {
     pub fn action(
         &self,
         b: &Button,
-        progress: &'static str,
+        progress: impl Into<String>,
         f: impl Fn(Stack) -> anyhow::Result<String> + Send + Sync + 'static,
     ) {
         self.view.gate(b);
         let j = self.clone();
+        let progress = progress.into();
         let f = std::sync::Arc::new(f);
         b.on_click(move || {
             let f = f.clone();
-            j.view.launch(&j.tx, progress, move |s| f(s))
+            j.view.launch(&j.tx, &progress, move |s| f(s))
         })
     }
 }
 pub fn manage(
     ui: &Ui,
     jobs: &Jobs,
-    open: &Button,
-    copy: &Button,
+    actions: &naui::Flow,
     id: Rc<dyn Fn() -> &'static str>,
-) {
-    jobs.view.gate(open);
-    jobs.view.gate(copy);
+    pages: impl IntoIterator<Item = usize>,
+) -> naui::Result<()> {
+    let open = ui.button("Open Adminer")?;
+    let heidi = ui.button("Open HeidiSQL")?;
+    let copy = ui.button("Copy password")?;
+    for button in [&open, &heidi, &copy] {
+        jobs.view.gate(button);
+        actions.append(button);
+    }
     let j = jobs.clone();
     let get = id.clone();
     open.set_tooltip(Some(
@@ -54,6 +60,50 @@ pub fn manage(
             Ok(format!(
                 "Adminer opened for {id}. Use Copy password to sign in."
             ))
+        })
+    });
+    let state = Rc::new(Cell::new(None));
+    let refresh = Rc::new({
+        let view = jobs.view.clone();
+        let button = heidi.clone();
+        let state = state.clone();
+        move || {
+            let installed = portstack::heidi::is_installed(&view.stack).ok();
+            if state.get() != installed {
+                state.set(installed);
+                button.set_text(if installed == Some(false) {
+                    "Install and open HeidiSQL"
+                } else {
+                    "Open HeidiSQL"
+                });
+            }
+            button.set_tooltip(Some(match installed {
+                Some(false) => "Download portable HeidiSQL, start the selected database, and open its login prompt.",
+                Some(true) => "Start the selected database and open its login prompt in portable HeidiSQL.",
+                None => "Check the HeidiSQL installation in Updates and tools.",
+            }));
+            button.set_enabled(installed.is_some() && !view.busy.get());
+        }
+    });
+    for page in pages {
+        let refresh = refresh.clone();
+        jobs.view.bind_refresh(page, move || refresh());
+    }
+    let j = jobs.clone();
+    let get = id.clone();
+    heidi.on_click(move || {
+        let engine = get();
+        let install = state.get() == Some(false);
+        let progress = if install {
+            "Installing and opening HeidiSQL…"
+        } else {
+            "Opening HeidiSQL…"
+        };
+        j.view.launch(&j.tx, progress, move |s| {
+            if install && !portstack::heidi::is_installed(&s)? {
+                portstack::heidi::command(&s, &["install"])?;
+            }
+            portstack::heidi::command(&s, &["launch", engine])
         })
     });
     let clipboard = ui.clipboard();
@@ -75,6 +125,7 @@ pub fn manage(
         }
         Err(e) => v.report(v.page.get(), &format!("{e:#}")),
     });
+    Ok(())
 }
 pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     let p = vpanel(ui, 12.)?;
@@ -200,26 +251,23 @@ pub fn dashboard(ui: &Ui, j: &Jobs) -> naui::Result<Panel> {
     j.view.bind_refresh(0, refresh);
     p.append(&ui.separator(Orientation::Horizontal)?);
     p.append(&label(ui, "Database manager", TextStyle::Heading)?);
-    let db = row(ui)?;
+    let db = ui.flow()?;
+    db.set_spacing(8., 8.);
     let engine = ui.combo_box()?;
     engine.set_items(&["MariaDB", "PostgreSQL", "MySQL"]);
     engine.set_selected(0);
     engine.set_accessible_label(Some("Database engine"));
-    let open = ui.button("Open Adminer")?;
-    let copy = ui.button("Copy password")?;
+    db.append(&engine);
     manage(
         ui,
         j,
-        &open,
-        &copy,
+        &db,
         Rc::new({
             let e = engine.clone();
             move || DATABASES[e.selected().unwrap_or(0)]
         }),
-    );
-    db.append(&engine);
-    db.append(&open);
-    db.append(&copy);
+        [0],
+    )?;
     p.append(&db);
     Ok(p)
 }
@@ -549,6 +597,10 @@ pub fn agents(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
 pub fn terminal(ui: &Ui, j: &Jobs, selected: Rc<Cell<usize>>) -> naui::Result<Panel> {
     let p = vpanel(ui, 8.)?;
     p.append(&label(ui, "Workspace terminal", TextStyle::LargeTitle)?);
+    let host = ui.label("Open interactive terminal and Project terminal use portable Windows Terminal when installed. Manage it in Updates and tools.")?;
+    host.set_wrap(true);
+    host.set_color(TextColor::Secondary);
+    p.append(&host);
     let screen = ui.text_area("")?;
     screen.set_read_only(true);
     screen.set_accessible_label(Some("Terminal screen"));

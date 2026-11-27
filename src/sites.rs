@@ -111,7 +111,7 @@ impl Stack {
                 );
             }
             return Ok(format!(
-                "worker_processes 1;\npid nginx.pid;\nerror_log \"{log}\";\nevents {{ worker_connections 512; }}\nhttp {{ include \"{base}/conf/mime.types\"; access_log off; {servers} }}\n"
+                "worker_processes 1;\npid nginx.pid;\nerror_log \"{log}\";\nevents {{ worker_connections 512; }}\nhttp {{ server_names_hash_bucket_size 128; include \"{base}/conf/mime.types\"; access_log off; {servers} }}\n"
             ));
         }
         let pid = path(&self.root.join("run/apache.pid"))?;

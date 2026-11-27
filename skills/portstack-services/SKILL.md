@@ -12,3 +12,5 @@ Node and Python are terminal runtimes. Open a fresh `portstack shell` after chan
 Use `restart_service` for one service. `list_sites` returns discovered .localhost names and document roots. After adding or renaming folders in www, `portstack site apply` regenerates the running web servers’ configurations and restarts them. nginx serves these hosts on 8080 and Apache on 8081.
 
 Automatic updates run while the desktop is open. The CLI command `portstack maintain` applies the same persisted preference once.
+
+The optional desktop clients use package IDs `windows-terminal` and `heidisql` with `check_update`, `install_package` and `update_package`. Check their installed and published versions with `check_update`. A human can open the workspace terminal with `portstack terminal open` or enter a checkout with `portstack project terminal NAME`. These launches use the drive-local Windows Terminal when installed.

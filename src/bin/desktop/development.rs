@@ -729,5 +729,45 @@ pub fn updates(ui: &Ui, jobs: &Jobs) -> naui::Result<Panel> {
         });
         bar.append(&b);
     }
+    optional_tool(
+        ui,
+        &panel,
+        jobs,
+        "HeidiSQL",
+        "Manage MariaDB, MySQL and PostgreSQL in a portable desktop client. Open it from the Database manager on Services or an engine’s package page.",
+        portstack::heidi::command,
+    )?;
+    optional_tool(
+        ui,
+        &panel,
+        jobs,
+        "Windows Terminal",
+        "Use portable Windows Terminal for workspace and project shells.",
+        portstack::winterm::command,
+    )?;
     Ok(panel)
+}
+
+fn optional_tool(
+    ui: &Ui,
+    panel: &Panel,
+    jobs: &Jobs,
+    name: &'static str,
+    description: &str,
+    command: fn(&Stack, &[&str]) -> Result<String>,
+) -> naui::Result<()> {
+    section(ui, panel, name)?;
+    help(ui, panel, description)?;
+    let bar = buttons(ui, panel)?;
+    for (title, op) in [
+        (format!("Check {name} installation"), "status"),
+        (format!("Check {name} updates"), "check"),
+        (format!("Install {name}"), "install"),
+        (format!("Update {name}"), "update"),
+    ] {
+        let button = ui.button(&title)?;
+        jobs.action(&button, format!("{title}…"), move |s| command(&s, &[op]));
+        bar.append(&button);
+    }
+    Ok(())
 }

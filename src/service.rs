@@ -116,6 +116,9 @@ pub(crate) fn database_identifier(id: &str, name: &str) -> Result<String> {
         format!("\u{60}{name}\u{60}")
     })
 }
+pub(crate) fn process_identity(pid: u32) -> Result<Option<(PathBuf, u64)>> {
+    Ok(Handle::inspect(pid, 0)?.map(|(_, path, created)| (path, created)))
+}
 fn same_file(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,

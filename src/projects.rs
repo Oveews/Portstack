@@ -392,7 +392,7 @@ fn proxy_config(s: &Stack, p: &Profile, dir: &Path, run: &Path, tls: bool) -> Re
         )
     };
     Ok(format!(
-        "daemon off;\nworker_processes 1;\npid {}; error_log {}; events {{ worker_connections 256; }} http {{ access_log off; include {}; map $http_upgrade $connection_upgrade {{ default upgrade; '' close; }} server {{ {reject} server_name _; return 404; }} server {{ {listen} server_name {}.localhost; location ~ (^|/)[.] {{ return 404; }} location ~* /portstack[.]toml$ {{ return 404; }} {route} }} }}",
+        "daemon off;\nworker_processes 1;\npid {}; error_log {}; events {{ worker_connections 256; }} http {{ server_names_hash_bucket_size 128; access_log off; include {}; map $http_upgrade $connection_upgrade {{ default upgrade; '' close; }} server {{ {reject} server_name _; return 404; }} server {{ {listen} server_name {}.localhost; location ~ (^|/)[.] {{ return 404; }} location ~* /portstack[.]toml$ {{ return 404; }} {route} }} }}",
         quote(&run.join("nginx.pid"))?,
         quote(&run.join("gateway.log"))?,
         quote(&s.package("nginx")?.join("conf/mime.types"))?,
@@ -647,6 +647,13 @@ fn describe(s: &Stack, name: &str) -> Result<String> {
         &json!({"name":name,"checkout":dir,"profile_digest":h,"profile":p,"url":url(&p,run.join("https.enabled").exists()),"gateway":"nginx","missing_pins":missing,"services_running":services,"runtime":state}),
     )?)
 }
+pub fn terminal(s: &Stack, name: &str, new_window: bool) -> Result<()> {
+    let (dir, p, _) = load(s, name)?;
+    for (id, version) in &p.runtimes {
+        install_pin(s, id, version)?;
+    }
+    s.launch_shell(&dir, environment(s, &p)?, Some(name), new_window)
+}
 pub fn command(s: &Stack, args: &[&str]) -> Result<String> {
     match args {
         ["list"] => Ok(serde_json::to_string(
@@ -672,17 +679,7 @@ pub fn command(s: &Stack, args: &[&str]) -> Result<String> {
             Ok(v)
         }
         ["terminal", n] => {
-            let (dir, p, _) = load(s, n)?;
-            for (id, v) in &p.runtimes {
-                install_pin(s, id, v)?;
-            }
-            let terminal = Command::new(catalog::sys("cmd.exe"))
-                .args(["/D", "/K"])
-                .envs(environment(s, &p)?)
-                .current_dir(dir)
-                .creation_flags(0x10)
-                .spawn()?;
-            s.record_terminal(terminal.id())?;
+            terminal(s, n, true)?;
             Ok(format!("Opened terminal for {n}"))
         }
         ["log", n] => {

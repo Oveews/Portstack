@@ -7,6 +7,9 @@ const HELP: &str = r#"Portstack · portable Windows development stack
   portstack update PACKAGE             Update an installed runtime
   portstack start|stop|restart PACKAGE|all     Control a service or read its latest log
   portstack db manage ENGINE           Launch Adminer for the local engine
+  portstack db heidi ENGINE            Open the local engine in HeidiSQL Portable
+  portstack heidi status|check|install|update    Manage HeidiSQL Portable
+  portstack terminal status|check|install|update|open    Manage or open Windows Terminal Portable
   portstack site list|apply            Discover project hosts or refresh web servers
   portstack site add NAME              Create www/NAME and apply its .localhost host
   portstack path add|remove|status     Manage portable tool commands in user PATH
@@ -55,6 +58,11 @@ fn execute() -> Result<()> {
         anyhow::ensure!(p.is_absolute(), "Absolute workspace path required");
         return Stack { root: p }.shell(false);
     }
+    if let ["shell-at", path, project] = a.as_slice() {
+        let root = std::path::PathBuf::from(path);
+        anyhow::ensure!(root.is_absolute(), "Absolute workspace path required");
+        return portstack::projects::terminal(&Stack { root }, project, false);
+    }
     let s = Stack::open()?;
     if let Some(msg) = portstack::transfer::dispatch(&s, &a)? {
         println!("{msg}");
@@ -92,6 +100,12 @@ fn execute() -> Result<()> {
             println!("{url}");
         }
         ["start", p] => println!("{}", s.start(p)?),
+        ["db", "heidi", engine] => {
+            println!("{}", portstack::heidi::command(&s, &["launch", engine])?)
+        }
+        ["heidi", args @ ..] => println!("{}", portstack::heidi::command(&s, args)?),
+        ["terminal", "open"] => s.shell(true)?,
+        ["terminal", args @ ..] => println!("{}", portstack::winterm::command(&s, args)?),
         ["stop", p] => println!("{}", s.stop(p)?),
         ["log", p] => println!("{}", s.log_tail(p)?),
         ["shell"] => s.shell(false)?,

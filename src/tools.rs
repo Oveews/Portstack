@@ -352,30 +352,62 @@ impl Stack {
             .unwrap_or(1))
     }
     pub fn shell(&self, new_window: bool) -> Result<()> {
+        self.launch_shell(
+            &self.root.join("www"),
+            self.environment()?,
+            None,
+            new_window,
+        )
+    }
+    pub(crate) fn launch_shell(
+        &self,
+        directory: &Path,
+        environment: Vec<(&'static str, OsString)>,
+        project: Option<&str>,
+        new_window: bool,
+    ) -> Result<()> {
         use std::os::windows::process::CommandExt;
         if new_window {
-            if let Some(local) = env::var_os("LOCALAPPDATA") {
-                let wt = Path::new(&local).join("Microsoft/WindowsApps/wt.exe");
-                if wt.exists() {
-                    let cli = app_dir()?.join("portstack.exe");
-                    if Command::new(wt)
-                        .args(["-w", "new", "new-tab", "--title", "Portstack", "-d"])
-                        .arg(self.root.join("www"))
-                        .arg(cli)
-                        .arg("shell-at")
-                        .arg(&self.root)
-                        .spawn()
-                        .is_ok()
-                    {
-                        return Ok(());
+            let _guard = self.named_lock("windows-terminal", true)?;
+            let portable = crate::winterm::executable(self)?;
+            let system = env::var_os("LOCALAPPDATA")
+                .map(|d| PathBuf::from(d).join("Microsoft/WindowsApps/wt.exe"))
+                .filter(|p| p.exists());
+            if let Some(host) = portable.as_ref().or(system.as_ref()) {
+                let mut launch = Command::new(host);
+                launch
+                    .args([
+                        "-w",
+                        "new",
+                        "new-tab",
+                        "--title",
+                        project.unwrap_or("Portstack"),
+                        "-d",
+                    ])
+                    .arg(directory)
+                    .arg(app_dir()?.join("portstack.exe"))
+                    .arg("shell-at")
+                    .arg(&self.root);
+                if let Some(name) = project {
+                    launch.arg(name);
+                }
+                launch
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                match launch.spawn() {
+                    Ok(_) => return Ok(()),
+                    Err(e) if portable.is_some() => {
+                        return Err(e).context("Unable to open Windows Terminal Portable");
                     }
+                    Err(_) => {}
                 }
             }
         }
         let mut c = Command::new(catalog::sys("cmd.exe"));
         c.args(["/D", "/K"])
-            .current_dir(self.root.join("www"))
-            .envs(self.environment()?);
+            .current_dir(directory)
+            .envs(environment);
         if new_window {
             let child = c.creation_flags(0x10).spawn()?;
             self.record_terminal(child.id())?;

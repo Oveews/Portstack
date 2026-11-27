@@ -2,6 +2,7 @@ pub mod agents;
 pub mod backup;
 pub mod catalog;
 pub mod extras;
+pub mod heidi;
 pub mod mcp;
 mod operation;
 pub mod projects;
@@ -10,6 +11,7 @@ pub mod sites;
 pub mod terminal;
 pub mod tools;
 pub mod transfer;
+pub mod winterm;
 use anyhow::{Context, Result, bail, ensure};
 use catalog::{IDS, executable, numbers, port, validate};
 use serde::{Deserialize, Serialize};
@@ -93,7 +95,7 @@ impl Stack {
         validate(id)?;
         self.named_lock(id, false)
     }
-    fn named_lock(&self, name: &str, wait: bool) -> Result<File> {
+    pub(crate) fn named_lock(&self, name: &str, wait: bool) -> Result<File> {
         let f = OpenOptions::new()
             .create(true)
             .truncate(false)

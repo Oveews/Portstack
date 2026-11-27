@@ -453,22 +453,22 @@ fn build(ui: &Ui, stack: Stack) -> naui::Result<()> {
     }
     shell.append(&v.output);
     shell.append(&activity);
-    let tools = row(ui)?;
-    let open = ui.button("Open Adminer")?;
-    let copy = ui.button("Copy password")?;
-    tools.append(&open);
-    tools.append(&copy);
+    let tools = ui.flow()?;
+    tools.set_spacing(8., 8.);
     v.db.append(&tools);
     workspace::manage(
         ui,
         &jobs,
-        &open,
-        &copy,
+        &tools,
         Rc::new({
             let v = v.clone();
             move || v.id()
         }),
-    );
+        IDS.iter()
+            .enumerate()
+            .filter(|(_, id)| is_db(id))
+            .map(|(i, _)| PACKAGES + i),
+    )?;
     let switch = Rc::new({
         let v = v.clone();
         move |index: usize| {

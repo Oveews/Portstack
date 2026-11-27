@@ -191,11 +191,21 @@ fn skill_dir() -> Result<PathBuf> {
 }
 fn previous_skill(name: &str, text: &str) -> bool {
     use sha2::{Digest, Sha256};
-    name == "portstack-databases"
-        && format!(
-            "{:x}",
-            Sha256::digest(text.replace("\r\n", "\n").as_bytes())
-        ) == "8b304d86aa824c0bb69e76073edf374974d97f0077bdf9c8479a9899deb6ab02"
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(text.replace("\r\n", "\n").as_bytes())
+    );
+    matches!(
+        (name, digest.as_str()),
+        (
+            "portstack-services",
+            "16e9143ea5e0b1c7ad3dd18077226ea3178dda91cd5c3b777c336204647b5fd5"
+        ) | (
+            "portstack-databases",
+            "d012fc7bd7116c543a90a3003b5525b066cdc8c05ed418fb76d2a1b527ca18f7"
+                | "8b304d86aa824c0bb69e76073edf374974d97f0077bdf9c8479a9899deb6ab02"
+        )
+    )
 }
 fn skills_to_install() -> Result<Vec<(PathBuf, &'static str)>> {
     let dir = skill_dir()?;

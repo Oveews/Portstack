@@ -95,7 +95,9 @@ fn schema(name: &str) -> Value {
         ) {
             vec!["php", "mariadb", "postgres", "mysql", "apache", "nginx"]
         } else {
-            IDS.to_vec()
+            let mut packages = IDS.to_vec();
+            packages.extend(["heidisql", "windows-terminal"]);
+            packages
         };
         props["package"] = json!({"type":"string","enum":ids});
         required.push("package");
@@ -121,6 +123,20 @@ fn call(s: &Stack, name: &str, args: &Value) -> Result<String> {
         ensure!(ids.iter().any(|v| v == id), "Unsupported package {id}")
     }
     match name {
+        "check_update" | "install_package" | "update_package"
+            if matches!(id, "heidisql" | "windows-terminal") =>
+        {
+            let op = match name {
+                "check_update" => "check",
+                "install_package" => "install",
+                _ => "update",
+            };
+            if id == "heidisql" {
+                crate::heidi::command(s, &[op])
+            } else {
+                crate::winterm::command(s, &[op])
+            }
+        }
         "list_projects" => crate::projects::command(s, &["list"]),
         "project_status" | "preview_project" | "start_project" | "stop_project" | "project_log" => {
             let project = args["project"].as_str().context("Missing project")?;
